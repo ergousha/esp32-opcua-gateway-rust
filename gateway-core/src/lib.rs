@@ -40,6 +40,38 @@ pub const MAX_TAGS: usize = 250;
 ///   below the client's input buffer guarantees single-chunk delivery.
 ///
 /// The MQTT input buffer must therefore stay above this value. A 250-tag
-/// bundle with realistic addresses is around 6 KB, so this leaves ~40 %
-/// headroom.
+/// bundle with realistic addresses and `u32` aliases is around 6.3 KB, so this
+/// leaves ~38 % headroom.
 pub const MAX_BUNDLE_BYTES: usize = 10 * 1024;
+
+/// Per-device hardware capability limits for tag bundles.
+///
+/// Advertised in `Reported.caps` so the control API and Web UI validate against
+/// the target device's actual tier (e.g. 250 tags / 10 KiB on ESP32-S3, or
+/// larger profiles on `gateway-host` and future hardware).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceLimits {
+    /// Maximum number of tags accepted in a single bundle.
+    pub max_tags: u32,
+    /// Maximum serialised bundle payload size in bytes.
+    pub max_bundle_bytes: u32,
+}
+
+/// Default limits for the ESP32-S3R8 firmware profile.
+pub const ESP32S3_LIMITS: DeviceLimits = DeviceLimits {
+    max_tags: MAX_TAGS as u32,
+    max_bundle_bytes: MAX_BUNDLE_BYTES as u32,
+};
+
+impl Default for DeviceLimits {
+    fn default() -> Self {
+        ESP32S3_LIMITS
+    }
+}
+
+impl DeviceLimits {
+    /// Encodes the limits in the compact `[max_tags, max_bundle_bytes]` wire form.
+    pub const fn as_caps(self) -> [u32; 2] {
+        [self.max_tags, self.max_bundle_bytes]
+    }
+}

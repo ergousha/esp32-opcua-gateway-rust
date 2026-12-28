@@ -34,6 +34,8 @@
 //! back off, how to encode a value) lives in `gateway-core` and is unit-tested
 //! on its own. This crate is the effectful shell around it.
 
+#[cfg(not(target_os = "espidf"))]
+pub mod browse;
 mod driver;
 pub mod session;
 pub mod variant;
@@ -52,6 +54,7 @@ use gateway_core::bundle::{self, BundleError, TagSpec};
 use gateway_core::health::Reported;
 use gateway_core::queue::SampleQueue;
 use gateway_core::settings::{DesiredSettings, SettingsError};
+use gateway_core::{DeviceLimits, ESP32S3_LIMITS};
 
 /// Wall clock in ms since the Unix epoch.
 ///
@@ -98,18 +101,31 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl AppliedConfig {
-    /// Validates `settings` and verifies `bundle` against them.
+    /// Validates `settings` and verifies `bundle` against them using the
+    /// default ESP32-S3 limits.
+    pub fn new(settings: DesiredSettings, bundle: &[u8]) -> Result<Self, ConfigError> {
+        Self::new_with_limits(settings, bundle, ESP32S3_LIMITS)
+    }
+
+    /// Validates `settings` and verifies `bundle` against them and `limits`.
     ///
     /// The one gate every configuration passes through, whether it came from
     /// the cloud, from flash, or from a file on a laptop: a bundle is accepted
     /// only when its version *and* SHA-256 match what the settings asked for.
-    pub fn new(settings: DesiredSettings, bundle: &[u8]) -> Result<Self, ConfigError> {
-        settings.validate().map_err(ConfigError::Settings)?;
-        let tags = bundle::parse_and_verify(
+    pub fn new_with_limits(
+        settings: DesiredSettings,
+        bundle: &[u8],
+        limits: DeviceLimits,
+    ) -> Result<Self, ConfigError> {
+        settings
+            .validate_with_limits(limits)
+            .map_err(ConfigError::Settings)?;
+        let tags = bundle::parse_and_verify_with_limits(
             bundle,
             &settings.cfg,
             settings.instance.ns,
             settings.instance.id_type,
+            limits,
         )
         .map_err(ConfigError::Bundle)?;
         Ok(Self { settings, tags })
@@ -123,6 +139,8 @@ pub struct Options {
     pub queue_capacity: usize,
     /// Reported as `fw` in the health snapshot.
     pub firmware_version: String,
+    /// Device capability limits advertised in `reported.caps`.
+    pub limits: DeviceLimits,
     /// Jitter seed for reconnect backoff. Must differ per device, or a whole
     /// fleet reconnects in lockstep after a server restart.
     pub backoff_seed: u32,
@@ -131,7 +149,8 @@ pub struct Options {
 }
 
 impl Options {
-    /// Defaults: the system clock, and a backoff seed from it.
+    /// Defaults: the system clock, ESP32-S3 limits, and a backoff seed from
+    /// the clock.
     ///
     /// The firmware overrides `backoff_seed` with one derived from the MAC,
     /// because a fleet that booted together has near-identical clocks.
@@ -143,6 +162,7 @@ impl Options {
         Self {
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             firmware_version: firmware_version.into(),
+            limits: ESP32S3_LIMITS,
             backoff_seed: nanos,
             clock: Arc::new(system_clock_ms),
         }
@@ -154,6 +174,7 @@ impl fmt::Debug for Options {
         f.debug_struct("Options")
             .field("queue_capacity", &self.queue_capacity)
             .field("firmware_version", &self.firmware_version)
+            .field("limits", &self.limits)
             .field("backoff_seed", &self.backoff_seed)
             .finish_non_exhaustive()
     }
@@ -175,6 +196,7 @@ pub fn new(options: Options) -> (Client, Driver) {
     let shared = Arc::new(Shared::new(
         options.queue_capacity,
         &options.firmware_version,
+        options.limits,
     ));
     let (commands, command_rx) = unbounded_channel();
     let client = Client {
@@ -362,10 +384,10 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(capacity: usize, fw: &str) -> Self {
+    fn new(capacity: usize, fw: &str, limits: DeviceLimits) -> Self {
         Self {
             queue: Mutex::new(SampleQueue::new(capacity)),
-            reported: Mutex::new(Reported::new(fw)),
+            reported: Mutex::new(Reported::with_limits(fw, limits)),
         }
     }
 

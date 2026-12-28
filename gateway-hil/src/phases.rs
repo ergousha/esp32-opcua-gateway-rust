@@ -518,7 +518,8 @@ async fn telemetry(ctx: &mut Ctx) -> Result<PhaseResult> {
         format!("versions={versions:?}"),
     );
 
-    let rows = rows_by_address(&batches);
+    let id_map = documents::tag_id_map(&catalogue::tags());
+    let rows = rows_by_address(&batches, &id_map);
     info(format!(
         "addresses seen: {} — {:?}",
         rows.len(),
@@ -662,7 +663,8 @@ async fn reconfig(ctx: &mut Ctx) -> Result<PhaseResult> {
         .cloud
         .wait_for_telemetry(start, 2, Duration::from_secs(180))
         .await;
-    let rows = rows_by_address(&batches);
+    let id_map = documents::tag_id_map(&subset);
+    let rows = rows_by_address(&batches, &id_map);
     let versions: std::collections::BTreeSet<u64> =
         batches.iter().filter_map(|b| b["v"].as_u64()).collect();
     r.check(

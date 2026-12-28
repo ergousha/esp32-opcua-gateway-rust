@@ -140,6 +140,7 @@ async fn provision_applies_every_present_tag_and_names_the_absent_one() {
         .map(|f| f.a.as_str())
         .collect();
     assert_eq!(failed, catalogue::missing_addresses());
+    assert_eq!(reported.failed_sample[0].id, 15);
     assert_eq!(reported.failed_sample[0].s, BAD_NODE_ID_UNKNOWN);
     assert_eq!(reported.last_error, None);
     assert_eq!(rig.server.sessions_activated(), 1);
@@ -173,7 +174,7 @@ async fn telemetry_matches_the_wire_contract_for_every_type() {
         "every batch carries cfg v1"
     );
 
-    let rows = rows_by_address(&batches);
+    let rows = rows_by_address(&batches, &catalogue::tags());
     let last = |address: &str| -> Vec<Value> {
         rows.get(address)
             .and_then(|r| r.last().cloned())
@@ -267,13 +268,19 @@ async fn status_transitions_are_reported_as_they_happen() {
     collect(&rig.client, Duration::from_millis(1_500)).await;
 
     rig.server.set_fault(false);
-    let rows = rows_by_address(&encode(collect(&rig.client, secs(2)).await));
+    let rows = rows_by_address(
+        &encode(collect(&rig.client, secs(2)).await),
+        &catalogue::present(),
+    );
     let cleared = rows["Line1.Faulty"].last().unwrap().clone();
     assert_eq!(cleared.len(), 3, "Good again: {cleared:?}");
     assert_eq!(cleared[2], FAULT_CLEARED_VALUE);
 
     rig.server.set_fault(true);
-    let rows = rows_by_address(&encode(collect(&rig.client, secs(2)).await));
+    let rows = rows_by_address(
+        &encode(collect(&rig.client, secs(2)).await),
+        &catalogue::present(),
+    );
     let faulted = rows["Line1.Faulty"].last().unwrap().clone();
     assert_eq!(
         faulted.get(3),
@@ -319,11 +326,12 @@ async fn reconfiguration_is_applied_live_on_the_same_session() {
         "samples after the switch are stamped v2"
     );
 
+    let v2_map = documents::tag_id_map(&v2);
     // The old subscriptions are gone: removed tags stop, and nothing is
     // delivered twice (once by the old subscription and once by the new).
     let removed: Vec<_> = samples
         .iter()
-        .filter(|s| s.address.starts_with("Line2."))
+        .filter(|s| !v2_map.contains_key(&s.id))
         .collect();
     assert!(
         removed.is_empty(),
@@ -332,7 +340,7 @@ async fn reconfiguration_is_applied_live_on_the_same_session() {
     let mut seen = HashSet::new();
     for s in &samples {
         assert!(
-            seen.insert((s.address.clone(), s.ts_ms, format!("{:?}", s.value))),
+            seen.insert((s.id, s.ts_ms, format!("{:?}", s.value))),
             "delivered twice: {s:?}"
         );
     }
@@ -365,8 +373,11 @@ async fn a_new_endpoint_is_a_new_session() {
     rig.server.stop().await;
     rig.client.drain(usize::MAX);
     let samples = collect(&rig.client, secs(2)).await;
+    let present_map = documents::tag_id_map(&catalogue::present());
     assert!(
-        samples.iter().any(|s| s.address == "Line1.Temp"),
+        samples
+            .iter()
+            .any(|s| present_map.get(&s.id) == Some(&"Line1.Temp")),
         "data keeps flowing from the new server"
     );
     assert!(rig.client.reported().state_is("running"));
@@ -633,4 +644,56 @@ fn every_catalogue_encoding_is_exercised() {
     ] {
         assert!(used.contains(&format!("{e:?}")), "no tag exercises {e:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browse_discovers_all_present_catalogue_tags() {
+    let server = TestServer::start(opcua_test_server::Options::loopback())
+        .await
+        .unwrap();
+    let tags = gateway_opcua::browse::browse_endpoint(&gateway_opcua::browse::BrowseOptions {
+        endpoint: server.endpoint(),
+        root_node_id: None,
+        max_depth: 8,
+        max_nodes: 500,
+        default_scan_rate_ms: 1_000,
+        keepalive_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    let expected: HashSet<&str> = catalogue::present()
+        .into_iter()
+        .map(|t| t.address)
+        .collect();
+    let found: HashSet<&str> = tags.iter().map(|t| t.address.as_str()).collect();
+    assert_eq!(found, expected);
+
+    for tag in &tags {
+        assert_eq!(tag.tag_uuid, "");
+        assert_eq!(tag.deadband, None);
+        if matches!(
+            tag.data_type.as_str(),
+            "Boolean" | "String" | "ByteString" | "Guid"
+        ) {
+            assert!(!tag.is_numeric, "{} should be non-numeric", tag.address);
+        }
+    }
+    let temp = tags.iter().find(|t| t.address == "Line1.Temp").unwrap();
+    assert_eq!(temp.data_type, "Double");
+    assert!(temp.is_numeric);
+
+    let running = tags.iter().find(|t| t.address == "Line1.Running").unwrap();
+    assert_eq!(running.data_type, "Boolean");
+    assert!(!running.is_numeric);
+
+    let csv = gateway_opcua::browse::format_csv(&tags);
+    assert!(csv.starts_with(
+        "tag_uuid,address,scan_rate_ms,deadband,id_type,data_type,label,unit,description\n"
+    ));
+    let json = gateway_opcua::browse::format_json(&tags).unwrap();
+    let parsed: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), catalogue::present().len());
+
+    server.stop().await;
 }

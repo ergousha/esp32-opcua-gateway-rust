@@ -220,14 +220,25 @@ pub fn encode(samples: Vec<Sample>) -> Vec<Value> {
 }
 
 /// Flattens published batches into `{address: [row, …]}`.
-pub fn rows_by_address(batches: &[Value]) -> HashMap<String, Vec<Vec<Value>>> {
+///
+/// Each row uses the wire format `[id_u32, dt_ms, value(, status)]` where
+/// `dt_ms` is relative to `batch["t"]`.
+pub fn rows_by_address(batches: &[Value], tags: &[Tag]) -> HashMap<String, Vec<Vec<Value>>> {
+    let id_map = documents::tag_id_map(tags);
     let mut out: HashMap<String, Vec<Vec<Value>>> = HashMap::new();
     for batch in batches {
+        let batch_t = batch["t"].as_i64().expect("batch has timestamp t");
         for row in batch["d"].as_array().expect("batch has rows") {
             let row = row.as_array().expect("row is an array").clone();
-            let address = row[0]
-                .as_str()
-                .expect("row starts with the address")
+            let id = row[0].as_u64().expect("row starts with the u32 tag alias") as u32;
+            let dt_ms = row[1].as_i64().expect("row carries relative dt_ms");
+            let _abs_ts = batch_t
+                .checked_add(dt_ms)
+                .expect("batch.t + dt_ms fits i64");
+            let address = id_map
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| panic!("unknown tag alias {id} in batch"))
                 .to_string();
             out.entry(address).or_default().push(row);
         }

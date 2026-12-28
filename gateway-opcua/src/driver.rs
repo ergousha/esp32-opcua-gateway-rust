@@ -110,8 +110,7 @@ pub(crate) async fn run(
             "OPC UA failure (attempt {}): {failure:#}; retrying in {delay} ms",
             backoff.attempt()
         );
-        set_state(&shared, DriverState::Error);
-        shared.with_reported(|r| r.set_error(format!("{failure:#}")));
+        set_error_state(&shared, format!("{failure:#}"));
 
         // Sleeping in a `select!` keeps a config change from waiting out a
         // 60 s backoff.
@@ -189,15 +188,29 @@ fn set_state(shared: &Shared, state: DriverState) {
     });
 }
 
+fn set_error_state(shared: &Shared, message: String) {
+    shared.with_reported(|r| {
+        if r.state != DriverState::Error {
+            log::info!(
+                "OPC UA driver: {} -> {}",
+                r.state.as_str(),
+                DriverState::Error.as_str()
+            );
+            r.state = DriverState::Error;
+        }
+        r.set_error(message);
+    });
+}
+
 /// Builds the sink that turns notifications into queued samples.
 ///
-/// The handle-to-address map is captured by the closure, which is why a
+/// The handle-to-alias map is captured by the closure, which is why a
 /// resync always rebuilds the subscriptions rather than mutating them: a stale
 /// map would misattribute values to the wrong tag, the worst failure mode a
 /// gateway has.
 fn make_sink(
     shared: Arc<Shared>,
-    handles: HashMap<u32, String>,
+    handles: HashMap<u32, u32>,
     cfg_v: u32,
     live: Arc<AtomicBool>,
 ) -> SampleSink {
@@ -205,7 +218,7 @@ fn make_sink(
         if !live.load(Ordering::SeqCst) {
             return;
         }
-        let Some(address) = handles.get(&raw.client_handle) else {
+        let Some(&id) = handles.get(&raw.client_handle) else {
             // Can only happen if the server echoes a handle we never sent.
             log::debug!(
                 "dropping notification for unknown handle {}",
@@ -215,7 +228,7 @@ fn make_sink(
         };
         shared.with_queue(|q| {
             q.push(Sample {
-                address: address.clone(),
+                id,
                 ts_ms: raw.ts_ms,
                 value: raw.value,
                 status: raw.status,
@@ -348,10 +361,10 @@ async fn sync(
     };
 
     let plans = plan::plan(&tags, MAX_ITEMS_PER_REQUEST);
-    let handles: HashMap<u32, String> = plans
+    let handles: HashMap<u32, u32> = plans
         .iter()
         .flat_map(|p| p.chunks.iter().flatten())
-        .map(|i| (i.client_handle, i.tag.address.clone()))
+        .map(|i| (i.client_handle, i.tag.id))
         .collect();
     let live = Arc::new(AtomicBool::new(true));
     let sink = make_sink(
@@ -383,6 +396,7 @@ async fn sync(
             for (item, missing) in chunk.iter().zip(missing) {
                 match missing {
                     Some(status) => failures.push(FailedTag {
+                        id: item.tag.id,
                         a: item.tag.address.clone(),
                         s: status,
                     }),
@@ -399,6 +413,7 @@ async fn sync(
                     applied += 1;
                 } else {
                     failures.push(FailedTag {
+                        id: item.tag.id,
                         a: item.tag.address.clone(),
                         s: outcome.status,
                     });

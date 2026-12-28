@@ -79,7 +79,7 @@ impl SampleQueue {
 
         // Full: prefer superseding a stale value for the same tag over losing
         // another tag's only observation.
-        if let Some(slot) = self.items.iter_mut().find(|s| s.address == sample.address) {
+        if let Some(slot) = self.items.iter_mut().find(|s| s.id == sample.id) {
             *slot = sample;
             self.coalesced += 1;
             return PushOutcome::Coalesced;
@@ -114,9 +114,9 @@ mod tests {
     use super::*;
     use crate::value::TagValue;
 
-    fn s(addr: &str, ts: i64) -> Sample {
+    fn s(id: u32, ts: i64) -> Sample {
         Sample {
-            address: addr.into(),
+            id,
             ts_ms: ts,
             value: TagValue::F64(ts as f64),
             status: 0,
@@ -127,61 +127,61 @@ mod tests {
     #[test]
     fn queues_in_order_until_full() {
         let mut q = SampleQueue::new(3);
-        assert_eq!(q.push(s("a", 1)), PushOutcome::Queued);
-        assert_eq!(q.push(s("b", 2)), PushOutcome::Queued);
-        assert_eq!(q.push(s("c", 3)), PushOutcome::Queued);
+        assert_eq!(q.push(s(1, 1)), PushOutcome::Queued);
+        assert_eq!(q.push(s(2, 2)), PushOutcome::Queued);
+        assert_eq!(q.push(s(3, 3)), PushOutcome::Queued);
         assert_eq!(q.len(), 3);
-        assert_eq!(q.pop().unwrap().address, "a");
+        assert_eq!(q.pop().unwrap().id, 1);
     }
 
     #[test]
     fn overflow_supersedes_the_same_tag_first() {
         let mut q = SampleQueue::new(2);
-        q.push(s("a", 1));
-        q.push(s("b", 2));
-        assert_eq!(q.push(s("a", 3)), PushOutcome::Coalesced);
+        q.push(s(1, 1));
+        q.push(s(2, 2));
+        assert_eq!(q.push(s(1, 3)), PushOutcome::Coalesced);
 
         assert_eq!(q.len(), 2);
         assert_eq!(q.coalesced(), 1);
         assert_eq!(q.dropped(), 0);
-        // "a" keeps its slot but carries the newest value; "b" survives.
+        // tag 1 keeps its slot but carries the newest value; tag 2 survives.
         let all: Vec<_> = q.drain(2);
-        assert_eq!(all[0].address, "a");
+        assert_eq!(all[0].id, 1);
         assert_eq!(all[0].ts_ms, 3);
-        assert_eq!(all[1].address, "b");
+        assert_eq!(all[1].id, 2);
     }
 
     #[test]
     fn overflow_drops_the_oldest_when_no_tag_matches() {
         let mut q = SampleQueue::new(2);
-        q.push(s("a", 1));
-        q.push(s("b", 2));
-        assert_eq!(q.push(s("c", 3)), PushOutcome::DroppedOldest);
+        q.push(s(1, 1));
+        q.push(s(2, 2));
+        assert_eq!(q.push(s(3, 3)), PushOutcome::DroppedOldest);
 
         assert_eq!(q.dropped(), 1);
         assert_eq!(q.coalesced(), 0);
         let all: Vec<_> = q.drain(2);
-        assert_eq!(all[0].address, "b");
-        assert_eq!(all[1].address, "c");
+        assert_eq!(all[0].id, 2);
+        assert_eq!(all[1].id, 3);
     }
 
     #[test]
     fn no_tag_starves_under_sustained_overflow() {
         let mut q = SampleQueue::new(4);
         for round in 0..100 {
-            for tag in ["a", "b", "c", "d"] {
+            for tag in 1..=4u32 {
                 q.push(s(tag, round));
             }
         }
-        let mut addrs: Vec<_> = q.drain(4).into_iter().map(|s| s.address).collect();
-        addrs.sort();
-        assert_eq!(addrs, vec!["a", "b", "c", "d"]);
+        let mut ids: Vec<_> = q.drain(4).into_iter().map(|s| s.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
     }
 
     #[test]
     fn drain_is_clamped_to_available_items() {
         let mut q = SampleQueue::new(8);
-        q.push(s("a", 1));
+        q.push(s(1, 1));
         assert_eq!(q.drain(100).len(), 1);
         assert!(q.is_empty());
     }
@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn clear_discards_everything() {
         let mut q = SampleQueue::new(8);
-        q.push(s("a", 1));
+        q.push(s(1, 1));
         q.clear();
         assert!(q.is_empty());
     }

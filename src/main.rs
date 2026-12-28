@@ -16,7 +16,6 @@
 mod eth;
 mod mqtt_util;
 mod settings_store;
-mod shadow;
 mod telemetry;
 mod wifi;
 

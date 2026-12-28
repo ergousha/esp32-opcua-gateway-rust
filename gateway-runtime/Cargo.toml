@@ -1,0 +1,17 @@
+[package]
+name = "gateway-runtime"
+version = "0.4.0"
+edition = "2021"
+publish = false
+description = "Platform-neutral gateway runtime: config plane, shadow hysteresis, store-and-forward publisher, and publish limiter."
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+serde_json = "1"
+gateway-core = { path = "../gateway-core" }
+gateway-opcua = { path = "../gateway-opcua" }
+
+[dev-dependencies]
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

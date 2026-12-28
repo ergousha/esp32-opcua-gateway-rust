@@ -36,11 +36,12 @@ pub struct Bundle {
 /// Builds the grouped wire form of the tag bundle and its digest.
 ///
 /// Byte-deterministic: groups are ordered by scan rate and tags keep their
-/// catalogue order, so republishing an unchanged tag set yields the same
-/// SHA-256 — which is what makes the gateway's idempotency check meaningful.
+/// catalogue order, assigned deterministic `1..=tags.len()` `u32` wire aliases,
+/// so republishing an unchanged tag set yields the same SHA-256 — which is what
+/// makes the gateway's idempotency check meaningful.
 pub fn bundle(thing: &str, version: u32, tags: &[Tag]) -> Bundle {
     // Structs rather than `json!`, which would sort the keys: the documented
-    // wire form is `{"v":…,"g":[{"r":…,"a":[…]}]}`, in that order.
+    // wire form is `{"v":…,"g":[{"r":…,"id":[…],"a":[…]}]}`, in that order.
     #[derive(Serialize)]
     struct Wire<'a> {
         v: u32,
@@ -49,19 +50,22 @@ pub fn bundle(thing: &str, version: u32, tags: &[Tag]) -> Bundle {
     #[derive(Serialize)]
     struct Group<'a> {
         r: u32,
+        id: Vec<u32>,
         a: Vec<&'a str>,
     }
 
-    let mut by_rate: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
-    for tag in tags {
-        by_rate
-            .entry(tag.scan_rate_ms)
-            .or_default()
-            .push(tag.address);
+    let mut by_rate: BTreeMap<u32, (Vec<u32>, Vec<&str>)> = BTreeMap::new();
+    for (idx, tag) in tags.iter().enumerate() {
+        let entry = by_rate.entry(tag.scan_rate_ms).or_default();
+        entry.0.push((idx + 1) as u32);
+        entry.1.push(tag.address);
     }
     let wire = Wire {
         v: version,
-        g: by_rate.into_iter().map(|(r, a)| Group { r, a }).collect(),
+        g: by_rate
+            .into_iter()
+            .map(|(r, (id, a))| Group { r, id, a })
+            .collect(),
     };
 
     // `serde_json::to_vec` never emits incidental whitespace, and the digest
@@ -79,6 +83,14 @@ pub fn bundle(thing: &str, version: u32, tags: &[Tag]) -> Bundle {
         count: tags.len(),
         topic: bundle_topic(thing, version),
     }
+}
+
+/// Deterministic `u32` wire alias -> tag address lookup matching [`bundle`].
+pub fn tag_id_map(tags: &[Tag]) -> BTreeMap<u32, &'static str> {
+    tags.iter()
+        .enumerate()
+        .map(|(idx, tag)| ((idx + 1) as u32, tag.address))
+        .collect()
 }
 
 /// Retained topic the bundle for `version` is published on.
@@ -199,7 +211,9 @@ mod tests {
         let text = String::from_utf8(a.payload.clone()).unwrap();
         assert!(!text.contains(' '), "no incidental whitespace: {text}");
         assert!(
-            text.starts_with(r#"{"v":1,"g":[{"r":1000,"a":["Line1.Temp","#),
+            text.starts_with(
+                r#"{"v":1,"g":[{"r":1000,"id":[1,2,3,4,5,6,7,8,9,10,11,12,15],"a":["Line1.Temp","#
+            ),
             "documented field order: {text}"
         );
 
@@ -217,16 +231,19 @@ mod tests {
 
     #[test]
     fn bundle_is_byte_identical_to_the_documented_contract() {
-        // The v1 bundle captured from the real bring-up run
-        // (docs/OPCUA_INTEGRATION_TEST.md §5.1). A different digest means the
-        // wire form changed, and every device holding a cached bundle would
-        // see it as a new configuration.
+        // The v1 bundle with deterministic `u32` wire aliases matching the
+        // catalogue order (`1..=15`).
         let bundle = bundle("28848553144F", 1, &catalogue::tags());
-        assert_eq!(bundle.payload.len(), 280);
+        let expected_payload = r#"{"v":1,"g":[{"r":1000,"id":[1,2,3,4,5,6,7,8,9,10,11,12,15],"a":["Line1.Temp","Line1.Pressure","Line1.Running","Line1.State","Line1.Counter","Line1.BigCounter","Line1.Serial","Line1.Blob","Line1.BatchId","Line1.Profile","Line1.Static","Line1.Faulty","Line1.DoesNotExist"]},{"r":5000,"id":[13,14],"a":["Line2.Level","Line2.Mode"]}]}"#;
+        let expected_sha: String = Sha256::digest(expected_payload.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert_eq!(
-            bundle.sha256,
-            "d037a0b510d550e108342d39fa080ff7b1588509169d19ced87d911a8ad50754"
+            String::from_utf8(bundle.payload.clone()).unwrap(),
+            expected_payload
         );
+        assert_eq!(bundle.sha256, expected_sha);
     }
 
     #[test]

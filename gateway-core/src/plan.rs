@@ -101,6 +101,7 @@ mod tests {
 
     fn tag(addr: &str, rate: u32) -> TagSpec {
         TagSpec {
+            id: 1,
             address: addr.into(),
             node_id: format!("ns=2;s={addr}"),
             scan_rate_ms: rate,

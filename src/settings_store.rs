@@ -15,6 +15,7 @@ use esp_idf_svc::nvs::{EspCustomNvs, EspNvsPartition, NvsCustom};
 use gateway_core::codec::{hex_eq_ignore_case, sha256_hex};
 use gateway_core::settings::DesiredSettings;
 use gateway_core::MAX_BUNDLE_BYTES;
+use gateway_runtime::{CachedConfig, ConfigStore, StoredState};
 
 /// Partition label; must match the `opcua` row in `partitions.csv`.
 const PARTITION: &str = "opcua";
@@ -27,13 +28,8 @@ const KEY_BUNDLE: &str = "bundle";
 /// Largest settings document we will store.
 const MAX_SETTINGS_BYTES: usize = 2 * 1024;
 
-/// A configuration recovered from flash.
-pub struct CachedConfig {
-    /// The settings document, exactly as it was validated.
-    pub settings: DesiredSettings,
-    /// The raw bundle bytes, so the digest can be re-verified on load.
-    pub bundle: Vec<u8>,
-}
+/// Minimal JSON persisted when the gateway is explicitly disabled.
+const DISABLED_SETTINGS_JSON: &[u8] = br#"{"enabled":false}"#;
 
 /// Read/write access to the persisted configuration.
 pub struct SettingsStore {
@@ -48,21 +44,6 @@ impl SettingsStore {
         let nvs = EspCustomNvs::new(partition, NAMESPACE, true)
             .with_context(|| format!("opening NVS namespace {NAMESPACE:?}"))?;
         Ok(Self { nvs })
-    }
-
-    /// Loads the cached configuration.
-    ///
-    /// Anything inconsistent — missing half, bad JSON, digest mismatch — is
-    /// reported as "no cache" rather than as an error: a corrupt cache must
-    /// degrade into a cloud-only boot, not into a boot loop.
-    pub fn load(&self) -> Option<CachedConfig> {
-        match self.try_load() {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                log::warn!("discarding unusable cached OPC UA config: {e:#}");
-                None
-            }
-        }
     }
 
     /// Length of a stored blob, refusing anything larger than we would accept.
@@ -84,28 +65,37 @@ impl SettingsStore {
         Ok(Some(len))
     }
 
-    fn try_load(&self) -> Result<Option<CachedConfig>> {
+    /// Loads the cached state (`Empty`, `Disabled`, or `Enabled`).
+    ///
+    /// Anything inconsistent — missing half, bad JSON, digest mismatch — is
+    /// reported as `Empty` rather than as an error: a corrupt cache must
+    /// degrade into a cloud-only boot, not into a boot loop.
+    fn try_load(&self) -> Result<StoredState> {
         // Size each buffer to the blob actually stored rather than to the
         // maximum we would accept. `load` is called again whenever a shadow
         // delta arrives, by which point TLS and the OPC UA session hold most
         // of the heap; asking for the full 10 KiB there aborts the process,
         // even though a real bundle is a few hundred bytes.
         let Some(settings_len) = self.blob_len_within(KEY_SETTINGS, MAX_SETTINGS_BYTES)? else {
-            return Ok(None);
+            return Ok(StoredState::Empty);
         };
         let mut settings_buf = vec![0u8; settings_len];
         let Some(raw_settings) = self.nvs.get_blob(KEY_SETTINGS, &mut settings_buf)? else {
-            return Ok(None);
+            return Ok(StoredState::Empty);
         };
         let settings: DesiredSettings =
             serde_json::from_slice(raw_settings).context("cached settings are not valid JSON")?;
 
+        if !settings.enabled {
+            return Ok(StoredState::Disabled);
+        }
+
         let Some(bundle_len) = self.blob_len_within(KEY_BUNDLE, MAX_BUNDLE_BYTES)? else {
-            return Ok(None);
+            return Ok(StoredState::Empty);
         };
         let mut bundle_buf = vec![0u8; bundle_len];
         let Some(bundle) = self.nvs.get_blob(KEY_BUNDLE, &mut bundle_buf)? else {
-            return Ok(None);
+            return Ok(StoredState::Empty);
         };
         let bundle = bundle.to_vec();
 
@@ -118,7 +108,39 @@ impl SettingsStore {
             .validate()
             .map_err(|e| anyhow!("cached settings are no longer valid: {e}"))?;
 
-        Ok(Some(CachedConfig { settings, bundle }))
+        Ok(StoredState::Enabled(Box::new(CachedConfig {
+            settings,
+            bundle,
+        })))
+    }
+
+    fn is_current(&self, settings: &DesiredSettings, bundle: &[u8]) -> bool {
+        let Ok(Some(existing_len)) = self.nvs.blob_len(KEY_BUNDLE) else {
+            return false;
+        };
+        if existing_len != bundle.len() {
+            return false;
+        }
+        match self.try_load() {
+            Ok(StoredState::Enabled(cached)) => {
+                cached.settings.cfg.v == settings.cfg.v
+                    && hex_eq_ignore_case(&cached.settings.cfg.sha256, &settings.cfg.sha256)
+                    && cached.settings == *settings
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ConfigStore for SettingsStore {
+    fn load_state(&self) -> StoredState {
+        match self.try_load() {
+            Ok(state) => state,
+            Err(e) => {
+                log::warn!("discarding unusable cached OPC UA config: {e:#}");
+                StoredState::Empty
+            }
+        }
     }
 
     /// Persists a configuration.
@@ -126,8 +148,8 @@ impl SettingsStore {
     /// The bundle is written before the settings, so the settings blob (which
     /// carries the digest) is only ever committed once the bundle it points at
     /// is already on flash. That ordering is what makes the mismatch check in
-    /// [`Self::load`] sufficient.
-    pub fn save(&mut self, settings: &DesiredSettings, bundle: &[u8]) -> Result<()> {
+    /// [`Self::load_state`] sufficient.
+    fn save(&mut self, settings: &DesiredSettings, bundle: &[u8]) -> Result<()> {
         if bundle.len() > MAX_BUNDLE_BYTES {
             return Err(anyhow!(
                 "bundle is {} B, NVS budget is {MAX_BUNDLE_BYTES} B",
@@ -159,20 +181,13 @@ impl SettingsStore {
         Ok(())
     }
 
-    fn is_current(&self, settings: &DesiredSettings, bundle: &[u8]) -> bool {
-        let Ok(Some(existing_len)) = self.nvs.blob_len(KEY_BUNDLE) else {
-            return false;
-        };
-        if existing_len != bundle.len() {
-            return false;
+    fn save_disabled(&mut self) -> Result<()> {
+        if matches!(self.try_load(), Ok(StoredState::Disabled)) {
+            log::debug!("cached OPC UA config already disabled; skipping NVS write");
+            return Ok(());
         }
-        match self.try_load() {
-            Ok(Some(cached)) => {
-                cached.settings.cfg.v == settings.cfg.v
-                    && hex_eq_ignore_case(&cached.settings.cfg.sha256, &settings.cfg.sha256)
-                    && cached.settings == *settings
-            }
-            _ => false,
-        }
+        self.nvs.set_blob(KEY_SETTINGS, DISABLED_SETTINGS_JSON)?;
+        log::info!("cached OPC UA disabled state to NVS");
+        Ok(())
     }
 }

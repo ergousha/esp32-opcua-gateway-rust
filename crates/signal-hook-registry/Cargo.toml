@@ -4,3 +4,7 @@ version = "1.4.8"
 edition = "2021"
 
 [dependencies]
+
+[target.'cfg(not(target_os = "espidf"))'.dependencies]
+errno = ">=0.2, <0.4"
+libc = "^0.2"

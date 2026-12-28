@@ -1,0 +1,7 @@
+target/
+.embuild/
+.git/
+gateway-hil/artifacts/
+cloud/
+docs/
+hardware/

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::codec::{hex_eq_ignore_case, sha256_hex};
 use crate::node::{node_id_string, IdType, NodeError};
 use crate::settings::CfgRef;
-use crate::{MAX_BUNDLE_BYTES, MAX_TAGS};
+use crate::{DeviceLimits, ESP32S3_LIMITS};
 
 /// Permitted scan-rate range, in milliseconds.
 pub const MIN_SCAN_RATE_MS: u32 = 50;
@@ -43,6 +43,8 @@ pub struct TagGroup {
     /// Optional per-group override of the instance-level `id_type`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub i: Option<IdType>,
+    /// Monotonic per-device wire tag aliases (`>= 1`), parallel to `a`.
+    pub id: Vec<u32>,
     /// Bare tag addresses.
     pub a: Vec<String>,
 }
@@ -50,7 +52,9 @@ pub struct TagGroup {
 /// One tag, after the groups have been flattened.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TagSpec {
-    /// Bare address as it appeared in the bundle. Doubles as the telemetry key.
+    /// Monotonic per-device wire tag alias (`>= 1`), used as the telemetry key.
+    pub id: u32,
+    /// Bare address as it appeared in the bundle.
     pub address: String,
     /// Fully rendered NodeId string, e.g. `ns=2;s=Chan1.Dev1.Tag0001`.
     pub node_id: String,
@@ -102,7 +106,18 @@ pub enum BundleError {
     },
     /// A scan rate was outside the permitted range.
     BadScanRate(u32),
-    /// The same address appeared twice; the telemetry key would be ambiguous.
+    /// A group's `id` and `a` arrays had different lengths.
+    IdCountMismatch {
+        /// Number of entries in `id`.
+        ids: usize,
+        /// Number of entries in `a`.
+        addresses: usize,
+    },
+    /// A tag alias was 0; wire aliases start at 1.
+    ZeroTagId,
+    /// The same wire tag alias appeared twice.
+    DuplicateId(u32),
+    /// The same address appeared twice; the address would be ambiguous.
     DuplicateAddress(String),
     /// An address could not be turned into a NodeId.
     BadAddress(String, NodeError),
@@ -131,6 +146,11 @@ impl fmt::Display for BundleError {
                 f,
                 "scan rate {r} ms outside {MIN_SCAN_RATE_MS}..={MAX_SCAN_RATE_MS}"
             ),
+            BundleError::IdCountMismatch { ids, addresses } => {
+                write!(f, "group has {ids} tag ids for {addresses} addresses")
+            }
+            BundleError::ZeroTagId => write!(f, "tag id 0 is reserved; ids must be >= 1"),
+            BundleError::DuplicateId(id) => write!(f, "duplicate tag id {id}"),
             BundleError::DuplicateAddress(a) => write!(f, "duplicate address {a:?}"),
             BundleError::BadAddress(a, e) => write!(f, "address {a:?}: {e}"),
             BundleError::Empty => write!(f, "bundle contains no tags"),
@@ -140,22 +160,35 @@ impl fmt::Display for BundleError {
 
 impl std::error::Error for BundleError {}
 
-/// Verifies `payload` against the shadow's `cfg` pointer and expands it into a
-/// flat, ordered tag list.
-///
-/// Verification order matters: cheap structural checks run before the SHA-256
-/// so a hostile or corrupt retained message cannot make the device hash
-/// megabytes.
+/// Verifies `payload` against the shadow's `cfg` pointer using the default
+/// ESP32-S3 limits and expands it into a flat, ordered tag list.
 pub fn parse_and_verify(
     payload: &[u8],
     cfg: &CfgRef,
     default_ns: u16,
     default_id_type: IdType,
 ) -> Result<Vec<TagSpec>, BundleError> {
-    if payload.len() > MAX_BUNDLE_BYTES {
+    parse_and_verify_with_limits(payload, cfg, default_ns, default_id_type, ESP32S3_LIMITS)
+}
+
+/// Verifies `payload` against the shadow's `cfg` pointer and `limits`, and
+/// expands it into a flat, ordered tag list.
+///
+/// Verification order matters: cheap structural checks run before the SHA-256
+/// so a hostile or corrupt retained message cannot make the device hash
+/// megabytes.
+pub fn parse_and_verify_with_limits(
+    payload: &[u8],
+    cfg: &CfgRef,
+    default_ns: u16,
+    default_id_type: IdType,
+    limits: DeviceLimits,
+) -> Result<Vec<TagSpec>, BundleError> {
+    let max_bytes = limits.max_bundle_bytes as usize;
+    if payload.len() > max_bytes {
         return Err(BundleError::TooLarge {
             len: payload.len(),
-            max: MAX_BUNDLE_BYTES,
+            max: max_bytes,
         });
     }
 
@@ -177,7 +210,7 @@ pub fn parse_and_verify(
         });
     }
 
-    let tags = expand(&bundle, default_ns, default_id_type)?;
+    let tags = expand_with_limits(&bundle, default_ns, default_id_type, limits)?;
 
     if tags.len() != cfg.n {
         return Err(BundleError::CountMismatch {
@@ -189,27 +222,49 @@ pub fn parse_and_verify(
     Ok(tags)
 }
 
-/// Flattens the grouped wire form into per-tag specs, validating as it goes.
-///
-/// Order is preserved so that a re-delivered identical bundle produces an
-/// identical plan and the diff comes out empty.
+/// Flattens the grouped wire form using the default ESP32-S3 limits.
 pub fn expand(
     bundle: &TagBundle,
     default_ns: u16,
     default_id_type: IdType,
 ) -> Result<Vec<TagSpec>, BundleError> {
+    expand_with_limits(bundle, default_ns, default_id_type, ESP32S3_LIMITS)
+}
+
+/// Flattens the grouped wire form into per-tag specs, validating against
+/// `limits` as it goes.
+///
+/// Order is preserved so that a re-delivered identical bundle produces an
+/// identical plan and the diff comes out empty.
+pub fn expand_with_limits(
+    bundle: &TagBundle,
+    default_ns: u16,
+    default_id_type: IdType,
+    limits: DeviceLimits,
+) -> Result<Vec<TagSpec>, BundleError> {
+    for group in &bundle.g {
+        if group.id.len() != group.a.len() {
+            return Err(BundleError::IdCountMismatch {
+                ids: group.id.len(),
+                addresses: group.a.len(),
+            });
+        }
+    }
+
     let total: usize = bundle.g.iter().map(|g| g.a.len()).sum();
     if total == 0 {
         return Err(BundleError::Empty);
     }
-    if total > MAX_TAGS {
+    let max_tags = limits.max_tags as usize;
+    if total > max_tags {
         return Err(BundleError::TooManyTags {
             requested: total,
-            max: MAX_TAGS,
+            max: max_tags,
         });
     }
 
-    let mut seen: HashSet<&str> = HashSet::with_capacity(total);
+    let mut seen_ids: HashSet<u32> = HashSet::with_capacity(total);
+    let mut seen_addrs: HashSet<&str> = HashSet::with_capacity(total);
     let mut out = Vec::with_capacity(total);
 
     for group in &bundle.g {
@@ -218,13 +273,20 @@ pub fn expand(
         }
         let id_type = group.i.unwrap_or(default_id_type);
 
-        for address in &group.a {
-            if !seen.insert(address.as_str()) {
+        for (&id, address) in group.id.iter().zip(&group.a) {
+            if id == 0 {
+                return Err(BundleError::ZeroTagId);
+            }
+            if !seen_ids.insert(id) {
+                return Err(BundleError::DuplicateId(id));
+            }
+            if !seen_addrs.insert(address.as_str()) {
                 return Err(BundleError::DuplicateAddress(address.clone()));
             }
             let node_id = node_id_string(default_ns, id_type, address)
                 .map_err(|e| BundleError::BadAddress(address.clone(), e))?;
             out.push(TagSpec {
+                id,
                 address: address.clone(),
                 node_id,
                 scan_rate_ms: group.r,
@@ -247,6 +309,7 @@ pub fn scan_rates(tags: &[TagSpec]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{MAX_BUNDLE_BYTES, MAX_TAGS};
 
     fn cfg_for(payload: &[u8], v: u32, n: usize) -> CfgRef {
         CfgRef {
@@ -258,9 +321,9 @@ mod tests {
     }
 
     const RAW: &str = r#"{"v":7,"g":[
-        {"r":1000,"d":0.0,"a":["slow","Chan1.Dev1.Tag0001"]},
-        {"r":250,"a":["fast"]},
-        {"r":250,"i":"i","a":["4711"]}
+        {"r":1000,"d":0.0,"id":[1,2],"a":["slow","Chan1.Dev1.Tag0001"]},
+        {"r":250,"id":[3],"a":["fast"]},
+        {"r":250,"i":"i","id":[4],"a":["4711"]}
     ]}"#;
 
     #[test]
@@ -269,14 +332,18 @@ mod tests {
         let tags = parse_and_verify(RAW.as_bytes(), &cfg, 2, IdType::S).unwrap();
 
         assert_eq!(tags.len(), 4);
+        assert_eq!(tags[0].id, 1);
         assert_eq!(tags[0].address, "slow");
         assert_eq!(tags[0].node_id, "ns=2;s=slow");
         assert_eq!(tags[0].scan_rate_ms, 1000);
         assert_eq!(tags[0].deadband, Some(0.0));
+        assert_eq!(tags[1].id, 2);
         assert_eq!(tags[1].node_id, "ns=2;s=Chan1.Dev1.Tag0001");
+        assert_eq!(tags[2].id, 3);
         assert_eq!(tags[2].scan_rate_ms, 250);
         assert_eq!(tags[2].deadband, None);
         // Per-group id_type override.
+        assert_eq!(tags[3].id, 4);
         assert_eq!(tags[3].node_id, "ns=2;i=4711");
     }
 
@@ -357,6 +424,66 @@ mod tests {
     }
 
     #[test]
+    fn id_count_mismatch_is_refused() {
+        let b = TagBundle {
+            v: 1,
+            g: vec![TagGroup {
+                r: 1000,
+                d: None,
+                i: None,
+                id: vec![1],
+                a: vec!["a".into(), "b".into()],
+            }],
+        };
+        assert_eq!(
+            expand(&b, 2, IdType::S),
+            Err(BundleError::IdCountMismatch {
+                ids: 1,
+                addresses: 2
+            })
+        );
+    }
+
+    #[test]
+    fn zero_tag_id_is_refused() {
+        let b = TagBundle {
+            v: 1,
+            g: vec![TagGroup {
+                r: 1000,
+                d: None,
+                i: None,
+                id: vec![0],
+                a: vec!["a".into()],
+            }],
+        };
+        assert_eq!(expand(&b, 2, IdType::S), Err(BundleError::ZeroTagId));
+    }
+
+    #[test]
+    fn duplicate_ids_are_refused() {
+        let b = TagBundle {
+            v: 1,
+            g: vec![
+                TagGroup {
+                    r: 1000,
+                    d: None,
+                    i: None,
+                    id: vec![7],
+                    a: vec!["a".into()],
+                },
+                TagGroup {
+                    r: 250,
+                    d: None,
+                    i: None,
+                    id: vec![7],
+                    a: vec!["b".into()],
+                },
+            ],
+        };
+        assert_eq!(expand(&b, 2, IdType::S), Err(BundleError::DuplicateId(7)));
+    }
+
+    #[test]
     fn duplicate_addresses_are_refused() {
         let b = TagBundle {
             v: 1,
@@ -365,12 +492,14 @@ mod tests {
                     r: 1000,
                     d: None,
                     i: None,
+                    id: vec![1],
                     a: vec!["a".into()],
                 },
                 TagGroup {
                     r: 250,
                     d: None,
                     i: None,
+                    id: vec![2],
                     a: vec!["a".into()],
                 },
             ],
@@ -390,6 +519,7 @@ mod tests {
                     r,
                     d: None,
                     i: None,
+                    id: vec![1],
                     a: vec!["a".into()],
                 }],
             };
@@ -405,6 +535,7 @@ mod tests {
                 r: 1000,
                 d: None,
                 i: None,
+                id: (1..=(MAX_TAGS + 1) as u32).collect(),
                 a: (0..MAX_TAGS + 1).map(|i| format!("t{i}")).collect(),
             }],
         };
@@ -414,6 +545,35 @@ mod tests {
                 requested: MAX_TAGS + 1,
                 max: MAX_TAGS
             })
+        );
+    }
+
+    #[test]
+    fn parse_and_verify_with_limits_supports_larger_bundles() {
+        let limits = DeviceLimits {
+            max_tags: 1_000,
+            max_bundle_bytes: 65_536,
+        };
+        let bundle = TagBundle {
+            v: 1,
+            g: vec![TagGroup {
+                r: 1000,
+                d: None,
+                i: None,
+                id: (1..=1_000).collect(),
+                a: (1..=1_000)
+                    .map(|i| format!("Chan1.Dev1.Tag{i:04}"))
+                    .collect(),
+            }],
+        };
+        let raw = serde_json::to_vec(&bundle).unwrap();
+        let cfg = cfg_for(&raw, 1, 1_000);
+        assert!(parse_and_verify(&raw, &cfg, 2, IdType::S).is_err());
+        assert_eq!(
+            parse_and_verify_with_limits(&raw, &cfg, 2, IdType::S, limits)
+                .unwrap()
+                .len(),
+            1_000
         );
     }
 
@@ -431,6 +591,7 @@ mod tests {
                 r: 1000,
                 d: None,
                 i: Some(IdType::I),
+                id: vec![1],
                 a: vec!["nope".into()],
             }],
         };
@@ -450,14 +611,15 @@ mod tests {
                 r: 1000,
                 d: None,
                 i: None,
+                id: (1..=MAX_TAGS as u32).collect(),
                 a: (1..=MAX_TAGS)
                     .map(|i| format!("Chan1.Dev1.Tag{i:04}"))
                     .collect(),
             }],
         };
         let raw = serde_json::to_vec(&bundle).unwrap();
-        // Realistic 18-character addresses land around 5.3 KB, comfortably
-        // inside both the NVS budget and the MQTT input buffer.
+        // Realistic 18-character addresses + u32 aliases land around 6.3 KB,
+        // comfortably inside both the NVS budget and the MQTT input buffer.
         let ceiling = MAX_BUNDLE_BYTES * 7 / 10;
         assert!(
             raw.len() < ceiling,

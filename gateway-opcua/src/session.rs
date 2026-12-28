@@ -273,6 +273,13 @@ impl Connection {
         })
     }
 
+    /// Exposes the underlying `async-opcua` session for host-only tooling
+    /// such as address-space browsing.
+    #[cfg(not(target_os = "espidf"))]
+    pub(crate) fn session(&self) -> &Arc<Session> {
+        &self.session
+    }
+
     /// False once the session event loop has terminated, i.e. the session is
     /// unrecoverably gone and the driver must reconnect.
     pub fn is_alive(&self) -> bool {

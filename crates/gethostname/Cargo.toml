@@ -4,3 +4,6 @@ version = "0.5.0"
 edition = "2021"
 
 [dependencies]
+
+[target.'cfg(all(unix, not(target_os = "espidf")))'.dependencies]
+libc = "0.2"

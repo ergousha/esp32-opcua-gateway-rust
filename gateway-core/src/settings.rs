@@ -10,7 +10,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::node::IdType;
-use crate::MAX_TAGS;
+use crate::{DeviceLimits, ESP32S3_LIMITS};
 
 /// The only security policy this firmware accepts in phase 1.
 pub const SECURITY_NONE: &str = "None";
@@ -43,11 +43,13 @@ pub struct DesiredSettings {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     /// Which server to talk to and how.
+    #[serde(default)]
     pub instance: InstanceSettings,
     /// How samples are batched and where they are published.
     #[serde(default)]
     pub telemetry: TelemetrySettings,
     /// Pointer to the out-of-band tag bundle.
+    #[serde(default)]
     pub cfg: CfgRef,
 }
 
@@ -103,7 +105,7 @@ pub struct TelemetrySettings {
 }
 
 /// Pointer to the tag bundle carried on a retained MQTT topic.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CfgRef {
     /// Bundle version. Monotonic; also embedded in the bundle itself.
     pub v: u32,
@@ -141,6 +143,22 @@ fn default_batch_max_bytes() -> usize {
 }
 fn default_batch_max_age_ms() -> u64 {
     60_000
+}
+
+impl Default for InstanceSettings {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            ns: 0,
+            ns_uri: None,
+            id_type: IdType::default(),
+            sec_mode: default_security(),
+            sec_policy: default_security(),
+            session_timeout_ms: default_session_timeout_ms(),
+            keepalive_ms: default_keepalive_ms(),
+            publish_ms: default_publish_ms(),
+        }
+    }
 }
 
 impl Default for TelemetrySettings {
@@ -268,11 +286,23 @@ fn validate_topic(topic: &str) -> Result<(), SettingsError> {
 }
 
 impl DesiredSettings {
-    /// Validates the document against the firmware's hard limits.
+    /// Validates the document against the default ESP32-S3 hard limits.
     pub fn validate(&self) -> Result<(), SettingsError> {
+        self.validate_with_limits(ESP32S3_LIMITS)
+    }
+
+    /// Validates the document against `limits`.
+    ///
+    /// A disabled document (`enabled: false`) short-circuits so a minimal
+    /// `{"enabled": false}` shadow payload can disable even an unconfigured
+    /// device cleanly, while full disabled documents remain valid.
+    pub fn validate_with_limits(&self, limits: DeviceLimits) -> Result<(), SettingsError> {
+        if !self.enabled {
+            return Ok(());
+        }
         self.instance.validate()?;
         self.telemetry.validate()?;
-        self.cfg.validate()?;
+        self.cfg.validate_with_limits(limits)?;
         Ok(())
     }
 }
@@ -336,12 +366,18 @@ impl TelemetrySettings {
 }
 
 impl CfgRef {
-    /// Validates the bundle pointer.
+    /// Validates the bundle pointer against the default ESP32-S3 limits.
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if self.n > MAX_TAGS {
+        self.validate_with_limits(ESP32S3_LIMITS)
+    }
+
+    /// Validates the bundle pointer against `limits`.
+    pub fn validate_with_limits(&self, limits: DeviceLimits) -> Result<(), SettingsError> {
+        let max = limits.max_tags as usize;
+        if self.n > max {
             return Err(SettingsError::TooManyTags {
                 requested: self.n,
-                max: MAX_TAGS,
+                max,
             });
         }
         if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -472,14 +508,33 @@ mod tests {
     #[test]
     fn tag_count_cap_is_enforced() {
         let mut s = golden();
-        s.cfg.n = MAX_TAGS + 1;
+        s.cfg.n = crate::MAX_TAGS + 1;
         assert_eq!(
             s.validate(),
             Err(SettingsError::TooManyTags {
-                requested: MAX_TAGS + 1,
-                max: MAX_TAGS
+                requested: crate::MAX_TAGS + 1,
+                max: crate::MAX_TAGS
             })
         );
+    }
+
+    #[test]
+    fn minimal_disable_document_parses_and_validates() {
+        let s: DesiredSettings = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(!s.enabled);
+        s.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_with_limits_supports_larger_hardware_profiles() {
+        let mut s = golden();
+        s.cfg.n = 600;
+        assert!(s.validate().is_err());
+        s.validate_with_limits(DeviceLimits {
+            max_tags: 1_000,
+            max_bundle_bytes: 65_536,
+        })
+        .unwrap();
     }
 
     #[test]
