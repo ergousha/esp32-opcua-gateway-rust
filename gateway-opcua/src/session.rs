@@ -36,9 +36,10 @@ use futures_core::Stream;
 use opcua_client::transport::TcpConnector;
 use opcua_client::{ClientBuilder, DataChangeCallback, IdentityToken, Session, SessionEventLoop};
 use opcua_types::{
-    constants::SECURITY_POLICY_NONE_URI, AttributeId, EndpointDescription, ExtensionObject,
-    MessageSecurityMode, MonitoredItemCreateRequest, MonitoringMode, MonitoringParameters, NodeId,
-    QualifiedName, ReadValueId, StatusCode, TimestampsToReturn, UserTokenPolicy, Variant,
+    constants::SECURITY_POLICY_NONE_URI, AttributeId, DataChangeFilter, DataChangeTrigger,
+    DeadbandType, EndpointDescription, ExtensionObject, MessageSecurityMode,
+    MonitoredItemCreateRequest, MonitoringMode, MonitoringParameters, NodeId, QualifiedName,
+    ReadValueId, StatusCode, TimestampsToReturn, UserTokenPolicy, Variant,
 };
 use tokio::task::JoinHandle;
 
@@ -62,6 +63,16 @@ pub type SampleSink = Arc<dyn Fn(RawSample) + Send + Sync>;
 pub struct ItemOutcome {
     /// StatusCode the server returned.
     pub status: u32,
+}
+
+/// Outcome of creating a subscription, including the server-revised
+/// publishing interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatedSubscription {
+    /// Server-assigned subscription ID.
+    pub id: u32,
+    /// Publishing interval the server actually revised to, in milliseconds.
+    pub revised_publish_ms: u32,
 }
 
 /// A live OPC UA session plus the task driving it.
@@ -330,7 +341,7 @@ impl Connection {
         publish_ms: u32,
         sink: SampleSink,
         clock: Clock,
-    ) -> Result<u32> {
+    ) -> Result<CreatedSubscription> {
         let interval = Duration::from_millis(publish_ms.max(1) as u64);
 
         // Keep-alive count is expressed in publishing intervals; ~10 s of
@@ -358,7 +369,19 @@ impl Connection {
             .await
             .map_err(|e| anyhow!("creating subscription at {publish_ms} ms: {e}"))?;
 
-        Ok(id)
+        let revised_publish_ms = self
+            .session
+            .subscription_state
+            .lock()
+            .get(id)
+            .map(|s| s.publishing_interval().as_millis().min(u32::MAX as u128) as u32)
+            .filter(|&ms| ms > 0)
+            .unwrap_or(publish_ms);
+
+        Ok(CreatedSubscription {
+            id,
+            revised_publish_ms,
+        })
     }
 
     /// Deletes subscriptions, together with their monitored items.
@@ -457,15 +480,23 @@ impl Connection {
         for item in items {
             let node_id = NodeId::from_str(&item.tag.node_id)
                 .map_err(|e| anyhow!("unparseable NodeId {}: {e:?}", item.tag.node_id))?;
+            let filter = match item.tag.deadband {
+                Some(value) if value.is_finite() && value > 0.0 => {
+                    ExtensionObject::from_message(DataChangeFilter {
+                        trigger: DataChangeTrigger::StatusValue,
+                        deadband_type: DeadbandType::Absolute as u32,
+                        deadband_value: value,
+                    })
+                }
+                _ => ExtensionObject::null(),
+            };
             requests.push(MonitoredItemCreateRequest {
                 item_to_monitor: ReadValueId::from(node_id),
                 monitoring_mode: MonitoringMode::Reporting,
                 requested_parameters: MonitoringParameters {
                     client_handle: item.client_handle,
                     sampling_interval: item.tag.scan_rate_ms as f64,
-                    // Deadband filtering is a phase-2 concern; the bundle
-                    // carries the value but the server is not asked for it yet.
-                    filter: ExtensionObject::null(),
+                    filter,
                     queue_size: ITEM_QUEUE_SIZE,
                     discard_oldest: true,
                 },

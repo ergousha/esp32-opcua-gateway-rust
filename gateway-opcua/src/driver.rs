@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -41,7 +41,7 @@ use gateway_core::health::{DriverState, FailedTag};
 use gateway_core::node::resolve_namespace;
 use gateway_core::plan::{self, MAX_ITEMS_PER_REQUEST};
 use gateway_core::settings::InstanceSettings;
-use gateway_core::value::is_good;
+use gateway_core::value::{is_good, TagValue};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::session::{Connection, SampleSink};
@@ -84,22 +84,54 @@ pub(crate) async fn run(
                 backoff.reset();
                 set_state(&shared, DriverState::Running);
 
-                tokio::select! {
-                    cmd = commands.recv() => match cmd {
-                        Some(cmd) => {
-                            apply(cmd, &mut desired, &mut commands);
-                            running = Some(session);
-                            continue;
-                        }
-                        None => {
+                let max_silence_ms = config.settings.telemetry.max_silence_s as i64 * 1_000;
+                let mut checkpoint_ticker = (max_silence_ms > 0).then(|| {
+                    let period_ms = (max_silence_ms / 4).clamp(250, 60_000) as u64;
+                    let mut interval = tokio::time::interval(Duration::from_millis(period_ms));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    interval
+                });
+                if let Some(ticker) = checkpoint_ticker.as_mut() {
+                    // Consume the immediate first tick so checkpoints wait a full period.
+                    ticker.tick().await;
+                }
+
+                let mut next_action = None;
+                while next_action.is_none() {
+                    tokio::select! {
+                        cmd = commands.recv() => match cmd {
+                            Some(cmd) => {
+                                apply(cmd, &mut desired, &mut commands);
+                                running = Some(session);
+                                next_action = Some(Ok(()));
+                                break;
+                            }
+                            None => {
+                                session.close().await;
+                                return;
+                            }
+                        },
+                        reason = session.connection.closed() => {
                             session.close().await;
-                            return;
+                            next_action = Some(Err(anyhow!("session lost: {reason}")));
+                            break;
                         }
-                    },
-                    reason = session.connection.closed() => {
-                        session.close().await;
-                        anyhow!("session lost: {reason}")
+                        _ = async {
+                            match checkpoint_ticker.as_mut() {
+                                Some(ticker) => {
+                                    ticker.tick().await;
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            emit_checkpoints(&shared, &session, max_silence_ms, &clock);
+                        }
                     }
+                }
+                match next_action {
+                    Some(Ok(())) => continue,
+                    Some(Err(e)) => e,
+                    None => unreachable!(),
                 }
             }
             Err(e) => e,
@@ -164,6 +196,14 @@ struct Session {
     synced: Synced,
 }
 
+struct LastObservation {
+    last_emitted_ms: i64,
+    value: TagValue,
+    status: u32,
+}
+
+type CheckpointMap = Arc<Mutex<HashMap<u32, LastObservation>>>;
+
 /// The subscriptions created for one configuration.
 struct Synced {
     /// The configuration's tags, as given — before any namespace renumbering,
@@ -174,6 +214,8 @@ struct Synced {
     /// Cleared when these subscriptions are retired; their sink checks it, so
     /// a notification already in flight cannot land under the new config.
     live: Arc<AtomicBool>,
+    /// Last emitted observation per active tag id for steady-tag checkpoints.
+    checkpoints: CheckpointMap,
 }
 
 impl Session {
@@ -239,6 +281,8 @@ fn make_sink(
     handles: HashMap<u32, u32>,
     cfg_v: u32,
     live: Arc<AtomicBool>,
+    checkpoints: CheckpointMap,
+    clock: Clock,
 ) -> SampleSink {
     Arc::new(move |raw| {
         if !live.load(Ordering::SeqCst) {
@@ -252,6 +296,8 @@ fn make_sink(
             );
             return;
         };
+        let obs_value = raw.value.clone();
+        let obs_status = raw.status;
         shared.with_queue(|q| {
             q.push(Sample {
                 id,
@@ -261,7 +307,57 @@ fn make_sink(
                 cfg_v,
             })
         });
+        // Lock `checkpoints` only after releasing `shared.queue`.
+        let mut map = checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            id,
+            LastObservation {
+                last_emitted_ms: (clock)(),
+                value: obs_value,
+                status: obs_status,
+            },
+        );
     })
+}
+
+fn emit_checkpoints(shared: &Arc<Shared>, session: &Session, max_silence_ms: i64, clock: &Clock) {
+    if !session.synced.live.load(Ordering::SeqCst) || !session.connection.is_alive() {
+        return;
+    }
+    let now = (clock)();
+    let due: Vec<Sample> = {
+        let mut map = session
+            .synced
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (&id, obs) in map.iter_mut() {
+            if now.saturating_sub(obs.last_emitted_ms) >= max_silence_ms {
+                obs.last_emitted_ms = now;
+                out.push(Sample {
+                    id,
+                    ts_ms: now,
+                    value: obs.value.clone(),
+                    status: obs.status,
+                    cfg_v: session.cfg_version,
+                });
+            }
+        }
+        out
+    };
+    if !due.is_empty() {
+        log::debug!(
+            "emitting {} steady-tag checkpoint samples (max_silence={} s)",
+            due.len(),
+            max_silence_ms / 1_000
+        );
+        shared.with_queue(|q| {
+            for sample in due {
+                q.push(sample);
+            }
+        });
+    }
 }
 
 async fn connect_and_sync(
@@ -393,26 +489,34 @@ async fn sync(
         .map(|i| (i.client_handle, i.tag.id))
         .collect();
     let live = Arc::new(AtomicBool::new(true));
+    let checkpoints: CheckpointMap = Arc::new(Mutex::new(HashMap::new()));
     let sink = make_sink(
         Arc::clone(shared),
         handles,
         config.settings.cfg.v,
         Arc::clone(&live),
+        Arc::clone(&checkpoints),
+        Arc::clone(clock),
     );
 
     let mut applied = 0usize;
     let mut failures: Vec<FailedTag> = Vec::new();
     let mut subscriptions = Vec::with_capacity(plans.len());
+    let mut min_revised_publish_ms: Option<u32> = None;
 
     for subscription in &plans {
-        let subscription_id = connection
+        let sub = connection
             .create_subscription(
                 subscription.scan_rate_ms,
                 Arc::clone(&sink),
                 Arc::clone(clock),
             )
             .await?;
-        subscriptions.push(subscription_id);
+        subscriptions.push(sub.id);
+        min_revised_publish_ms = Some(
+            min_revised_publish_ms
+                .map_or(sub.revised_publish_ms, |m| m.min(sub.revised_publish_ms)),
+        );
 
         for chunk in &subscription.chunks {
             // Addresses the server does not have are failed here, whatever the
@@ -433,7 +537,7 @@ async fn sync(
                 continue;
             }
 
-            let outcomes = connection.create_items(subscription_id, &present).await?;
+            let outcomes = connection.create_items(sub.id, &present).await?;
             for (item, outcome) in present.iter().zip(outcomes) {
                 if is_good(outcome.status) {
                     applied += 1;
@@ -467,7 +571,7 @@ async fn sync(
 
     shared.with_reported(|r| {
         r.cfg_v = config.settings.cfg.v;
-        r.srv_publish_ms = instance.publish_ms;
+        r.srv_publish_ms = min_revised_publish_ms.unwrap_or(0);
         r.set_sync_outcome(applied, failures);
     });
 
@@ -475,6 +579,7 @@ async fn sync(
         tags: config.tags.clone(),
         subscriptions,
         live,
+        checkpoints,
     })
 }
 

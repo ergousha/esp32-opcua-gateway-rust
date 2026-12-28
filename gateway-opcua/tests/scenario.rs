@@ -713,3 +713,262 @@ async fn browse_discovers_all_present_catalogue_tags() {
 
     server.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2: deadband, steady-tag checkpoint, srv_publish_ms, 250-tag perf
+// ---------------------------------------------------------------------------
+
+/// `BadFilterNotAllowed`, returned for deadband filters on non-numeric nodes.
+const BAD_FILTER_NOT_ALLOWED: u32 = 0x8045_0000;
+
+fn tag_with(
+    address: &str,
+    scan_rate_ms: u32,
+    deadband: Option<f64>,
+) -> opcua_test_server::catalogue::Tag {
+    let mut t = catalogue::tag(address).unwrap_or_else(|| panic!("unknown tag {address}"));
+    t.scan_rate_ms = scan_rate_ms;
+    t.deadband = deadband;
+    t
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn absolute_deadband_suppresses_small_changes_and_passes_steps() {
+    let rig = Rig::start().await;
+    rig.server.set_frozen(true);
+    rig.server
+        .write("Line1.Temp", opcua_types::Variant::Double(20.0))
+        .unwrap();
+
+    let tags = vec![tag_with("Line1.Temp", 250, Some(0.5))];
+    let reported = rig.apply_and_wait(rig.config(1, &tags, |_| {})).await;
+    assert_eq!(reported.applied, 1);
+    assert_eq!(reported.failed, 0);
+
+    // Drain initial 20.0 sample.
+    let initial = collect(&rig.client, Duration::from_millis(700)).await;
+    assert_eq!(initial.len(), 1, "expected initial sample: {initial:?}");
+
+    // Changes inside ±0.5 from 20.0 must be suppressed.
+    for v in [20.2, 20.4, 19.7, 20.5] {
+        rig.server
+            .write("Line1.Temp", opcua_types::Variant::Double(v))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+    let suppressed = collect(&rig.client, Duration::from_millis(600)).await;
+    assert!(
+        suppressed.is_empty(),
+        "expected deadband suppression, got {suppressed:?}"
+    );
+
+    // Step beyond ±0.5 must be delivered.
+    rig.server
+        .write("Line1.Temp", opcua_types::Variant::Double(21.0))
+        .unwrap();
+    let step = collect(&rig.client, Duration::from_millis(1_000)).await;
+    assert!(
+        step.iter()
+            .any(|s| s.value == gateway_core::value::TagValue::F64(21.0)),
+        "expected step sample 21.0, got {step:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_numeric_deadband_returns_bad_filter_not_allowed_without_breaking_numeric() {
+    let rig = Rig::start().await;
+    let tags = vec![
+        tag_with("Line1.Temp", 250, Some(0.5)),
+        tag_with("Line1.Running", 250, Some(1.0)),
+        tag_with("Line1.State", 250, Some(1.0)),
+    ];
+    let reported = rig.apply_and_wait(rig.config(1, &tags, |_| {})).await;
+    assert_eq!(reported.applied, 1);
+    assert_eq!(reported.failed, 2);
+    for failed in &reported.failed_sample {
+        assert_eq!(failed.s, BAD_FILTER_NOT_ALLOWED, "{failed:?}");
+        assert!(
+            failed.a == "Line1.Running" || failed.a == "Line1.State",
+            "{failed:?}"
+        );
+    }
+
+    let samples = collect(&rig.client, Duration::from_millis(1_200)).await;
+    assert!(
+        samples.iter().any(|s| s.id == 1),
+        "numeric Line1.Temp should keep flowing"
+    );
+    assert!(
+        samples.iter().all(|s| s.id == 1),
+        "rejected non-numeric tags must not emit samples: {samples:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_reconfig_modifying_only_deadband_applies_without_reconnect() {
+    let rig = Rig::start().await;
+    rig.server.set_frozen(true);
+    rig.server
+        .write("Line1.Temp", opcua_types::Variant::Double(50.0))
+        .unwrap();
+
+    let v1 = vec![tag_with("Line1.Temp", 250, None)];
+    rig.apply_and_wait(rig.config(1, &v1, |_| {})).await;
+    assert_eq!(rig.server.sessions_activated(), 1);
+    collect(&rig.client, Duration::from_millis(600)).await;
+
+    let v2 = vec![tag_with("Line1.Temp", 250, Some(5.0))];
+    let reported = rig.apply_and_wait(rig.config(2, &v2, |_| {})).await;
+    assert_eq!(reported.applied, 1);
+    assert_eq!(reported.cfg_v, 2);
+    assert_eq!(rig.server.sessions_activated(), 1, "must not reconnect");
+
+    // Drain v2 initial value.
+    collect(&rig.client, Duration::from_millis(600)).await;
+
+    rig.server
+        .write("Line1.Temp", opcua_types::Variant::Double(51.0))
+        .unwrap();
+    let suppressed = collect(&rig.client, Duration::from_millis(700)).await;
+    assert!(
+        suppressed.is_empty(),
+        "±1.0 should be suppressed by deadband 5.0: {suppressed:?}"
+    );
+
+    rig.server
+        .write("Line1.Temp", opcua_types::Variant::Double(60.0))
+        .unwrap();
+    let step = collect(&rig.client, Duration::from_millis(1_000)).await;
+    assert!(
+        step.iter()
+            .any(|s| s.value == gateway_core::value::TagValue::F64(60.0)),
+        "±10.0 should pass deadband 5.0: {step:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steady_tag_checkpoint_emits_while_connected_and_stops_on_disconnect() {
+    let rig = Rig::start().await;
+    let tags = vec![tag_with("Line1.Static", 250, None)];
+    rig.apply_and_wait(rig.config(1, &tags, |d| {
+        d.max_silence_s = 2;
+    }))
+    .await;
+
+    let samples = collect(&rig.client, Duration::from_millis(5_000)).await;
+    assert!(
+        samples.len() >= 2,
+        "expected initial + >=1 checkpoint sample within 5 s, got {}",
+        samples.len()
+    );
+
+    let _opts = rig.server.stop().await;
+    wait_for(&rig.client, "error after stop", secs(5), |r| {
+        r.state_is("error")
+    })
+    .await;
+    rig.client.drain(usize::MAX);
+    let after_stop = collect(&rig.client, Duration::from_millis(3_000)).await;
+    assert!(
+        after_stop.is_empty(),
+        "checkpoints must stop when disconnected: {after_stop:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reported_srv_publish_ms_reflects_server_revised_minimum() {
+    let rig = Rig::start().await;
+    let tags = vec![
+        tag_with("Line1.Temp", 250, None),
+        tag_with("Line2.Level", 1_000, None),
+    ];
+    let reported = rig
+        .apply_and_wait(rig.config(1, &tags, |d| {
+            d.publish_ms = 7_777;
+        }))
+        .await;
+    assert_eq!(reported.srv_publish_ms, 250);
+
+    // 50 ms is below async-opcua-server's default 100 ms minimum publishing interval.
+    let fast_tags = vec![tag_with("Line1.Temp", 50, None)];
+    let reported = rig
+        .apply_and_wait(rig.config(2, &fast_tags, |d| {
+            d.publish_ms = 7_777;
+        }))
+        .await;
+    assert_eq!(reported.srv_publish_ms, 100);
+
+    rig.client.disable().unwrap();
+    let idle = wait_for(&rig.client, "idle", secs(5), |r| r.state_is("idle")).await;
+    assert_eq!(idle.srv_publish_ms, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn perf_250_tags_sync_and_browse_parity() {
+    let server = TestServer::start(opcua_test_server::Options {
+        profile: opcua_test_server::Profile::Perf,
+        tags: 250,
+        churn: opcua_test_server::Churn::Normal,
+        tick: Duration::from_millis(250),
+        ..opcua_test_server::Options::loopback()
+    })
+    .await
+    .unwrap();
+
+    let exported = server.export_tags();
+    assert_eq!(exported.len(), 250);
+    let bundle = documents::bundle_from_export_tags(THING, 1, &exported, true);
+    assert!(
+        bundle.payload.len() < MAX_BUNDLE_BYTES,
+        "250-tag bundle {} B >= {} B",
+        bundle.payload.len(),
+        MAX_BUNDLE_BYTES
+    );
+
+    let desired = Desired::new(server.endpoint(), server.namespace_index());
+    let settings: DesiredSettings =
+        serde_json::from_value(desired.to_json(THING, &bundle)).unwrap();
+    let config = gateway_opcua::AppliedConfig::new(settings, &bundle.payload).unwrap();
+
+    let client = client();
+    client.apply(config).unwrap();
+    let reported = wait_for(&client, "250 tags running", secs(30), |r| {
+        r.state_is("running") && r.cfg_v == 1
+    })
+    .await;
+    assert_eq!(reported.applied, 250);
+    assert_eq!(reported.failed, 0);
+    assert_eq!(reported.srv_publish_ms, 250);
+
+    let browse = gateway_opcua::browse::browse_endpoint(&gateway_opcua::browse::BrowseOptions {
+        endpoint: server.endpoint(),
+        root_node_id: None,
+        max_depth: 8,
+        max_nodes: 500,
+        default_scan_rate_ms: 1_000,
+        keepalive_ms: 5_000,
+    })
+    .await
+    .unwrap();
+    assert!(!browse.truncated);
+    assert_eq!(browse.failed_nodes, 0);
+    let expected_addrs: HashSet<&str> = exported.iter().map(|t| t.address.as_str()).collect();
+    let browsed_addrs: HashSet<&str> = browse.tags.iter().map(|t| t.address.as_str()).collect();
+    assert_eq!(browsed_addrs, expected_addrs);
+
+    for tag in &browse.tags {
+        let orig = exported.iter().find(|e| e.address == tag.address).unwrap();
+        assert_eq!(
+            tag.is_numeric,
+            opcua_test_server::export::is_numeric_data_type(&orig.data_type),
+            "{}",
+            tag.address
+        );
+        if !tag.is_numeric {
+            assert_eq!(tag.deadband, None, "{}", tag.address);
+        }
+    }
+
+    drop(client);
+    server.stop().await;
+}

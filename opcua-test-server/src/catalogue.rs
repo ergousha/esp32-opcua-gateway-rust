@@ -96,6 +96,14 @@ pub struct Tag {
     pub address: &'static str,
     /// Sampling interval, and therefore which subscription the tag lands in.
     pub scan_rate_ms: u32,
+    /// Optional absolute deadband filter (`None` for non-numeric or disabled).
+    pub deadband: Option<f64>,
+    /// OPC UA DataType name for exports and metadata.
+    pub data_type: &'static str,
+    /// Human-readable label for exports.
+    pub label: &'static str,
+    /// Engineering unit for exports.
+    pub unit: &'static str,
     /// `false` means the node is deliberately *not* created, which is how the
     /// per-item failure path gets exercised.
     pub present: bool,
@@ -188,6 +196,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Temp",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Double",
+        label: "Line 1 Temperature",
+        unit: "°C",
         present: true,
         value: line1_temp,
         changes: true,
@@ -198,6 +210,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Pressure",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Float",
+        label: "Line 1 Pressure",
+        unit: "bar",
         present: true,
         value: line1_pressure,
         changes: true,
@@ -208,6 +224,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Running",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Boolean",
+        label: "Line 1 Running",
+        unit: "",
         present: true,
         value: line1_running,
         changes: true,
@@ -218,6 +238,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.State",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "String",
+        label: "Line 1 State",
+        unit: "",
         present: true,
         value: line1_state,
         changes: true,
@@ -228,6 +252,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Counter",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "UInt32",
+        label: "Line 1 Counter",
+        unit: "count",
         present: true,
         value: line1_counter,
         changes: true,
@@ -238,6 +266,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.BigCounter",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Int64",
+        label: "Line 1 Big Counter",
+        unit: "count",
         present: true,
         value: line1_big_counter,
         changes: true,
@@ -248,6 +280,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Serial",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "UInt64",
+        label: "Line 1 Serial",
+        unit: "",
         present: true,
         value: line1_serial,
         changes: true,
@@ -258,6 +294,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Blob",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "ByteString",
+        label: "Line 1 Blob",
+        unit: "",
         present: true,
         value: line1_blob,
         changes: true,
@@ -268,6 +308,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.BatchId",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Guid",
+        label: "Line 1 Batch ID",
+        unit: "",
         present: true,
         value: line1_batch_id,
         changes: false,
@@ -278,6 +322,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Profile",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Double[]",
+        label: "Line 1 Profile",
+        unit: "",
         present: true,
         value: line1_profile,
         changes: true,
@@ -288,6 +336,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Static",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Double",
+        label: "Line 1 Static",
+        unit: "",
         present: true,
         value: line1_static,
         changes: false,
@@ -299,6 +351,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.Faulty",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Double",
+        label: "Line 1 Faulty",
+        unit: "",
         present: true,
         value: line1_faulty,
         changes: false,
@@ -310,6 +366,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line2.Level",
         scan_rate_ms: SLOW_MS,
+        deadband: None,
+        data_type: "Double",
+        label: "Line 2 Level",
+        unit: "%",
         present: true,
         value: line2_level,
         changes: true,
@@ -320,6 +380,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line2.Mode",
         scan_rate_ms: SLOW_MS,
+        deadband: None,
+        data_type: "Int16",
+        label: "Line 2 Mode",
+        unit: "",
         present: true,
         value: line2_mode,
         changes: true,
@@ -331,6 +395,10 @@ const TAGS: &[Tag] = &[
     Tag {
         address: "Line1.DoesNotExist",
         scan_rate_ms: FAST_MS,
+        deadband: None,
+        data_type: "Double",
+        label: "Line 1 Missing",
+        unit: "",
         present: false,
         value: absent,
         changes: false,

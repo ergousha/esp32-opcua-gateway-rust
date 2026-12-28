@@ -17,3 +17,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net",
 gateway-core = { path = "../gateway-core" }
 gateway-opcua = { path = "../gateway-opcua" }
 gateway-runtime = { path = "../gateway-runtime" }
+
+[dev-dependencies]
+opcua-test-server = { path = "../opcua-test-server" }

@@ -70,10 +70,30 @@ impl TagValue {
         match self {
             TagValue::Null => 4,
             TagValue::Bool(_) => 5,
-            // Covers the tagged `{"$t":"f64","v":"-Infinity"}` form too.
-            TagValue::F64(_) => 30,
-            // Covers the tagged `{"$t":"i64","v":"-9223372036854775808"}` form.
-            TagValue::I64(_) | TagValue::U64(_) => 42,
+            // Finite numbers serialize compactly; only non-finite/out-of-range
+            // values expand to tagged objects. Final gzip wire size is always
+            // enforced strictly by `Batch::encode_gzip_chunks`.
+            TagValue::F64(f) => {
+                if f.is_finite() {
+                    10
+                } else {
+                    30
+                }
+            }
+            TagValue::I64(i) => {
+                if (-SAFE_INT..=SAFE_INT).contains(i) {
+                    10
+                } else {
+                    42
+                }
+            }
+            TagValue::U64(u) => {
+                if *u <= SAFE_INT as u64 {
+                    10
+                } else {
+                    42
+                }
+            }
             TagValue::Str(s) => s.len() + 8,
             TagValue::Bytes(b) => b.len().div_ceil(3) * 4 + 20,
             TagValue::Guid(g) => g.len() + 22,

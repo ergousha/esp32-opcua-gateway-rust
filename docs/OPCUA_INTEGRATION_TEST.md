@@ -1331,3 +1331,48 @@ espflash flash --port <port> --bootloader target/stack-debug/bootloader.bin \
   addresses in the catalogue, keep the number of distinct scan rates small, and
   watch `reported.free_heap` on hardware — the cap is supposed to be a measured
   number, and the HIL run is where that measurement has to happen.
+
+---
+
+## 12. 250-Tag Local Performance Benchmark (Phase 2)
+
+Automated host benchmark harness: [`gateway-host/examples/bench_250.rs`](../gateway-host/examples/bench_250.rs),
+running the real `gateway-core` + `gateway-opcua` + `gateway-runtime` stack
+(with `gateway_opcua::preload_types()` called at startup, matching ESP32 boot)
+against `opcua-test-server --profile perf --tags 250 --churn normal`
+(`tick = 250 ms`, 5 distinct scan rates: `250`, `1000`, `2000`, `5000`, `10000 ms`,
+25 fast / 75 medium noisy with `deadband = 0.5` / 150 slow steady+bool+string).
+
+### Reproduce
+
+```sh
+RUSTUP_TOOLCHAIN=stable cargo run --release -p gateway-host --example bench_250 --target host-tuple -- --duration-s 60 --outage-s 15
+```
+
+### Measured Results (`--duration-s 60 --outage-s 15`, release, `RAW_STAGING_MULTIPLIER = 3`, `Compression::fast()`)
+
+| Metric | Profile A (`3,700 B`, no deadband) | Profile B (`3,700 B`, deadband + checkpoint + 15 s outage) | Profile C (`5,000 B`, `60/min`, deadband, `30 s` age) |
+| --- | ---: | ---: | ---: |
+| Applied / Failed tags | 250 / 0 | 250 / 0 | 250 / 0 |
+| `reported.srv_publish_ms` | 250 ms | 250 ms | 250 ms |
+| Sync time (`Connecting → Running`) | 22 ms | 21 ms | 22 ms |
+| Bundle wire size (cap `10,240 B`) | 6,403 B | 6,443 B | 6,443 B |
+| Host heap delta / peak delta | 2,253,149 B / 2,663,823 B (~2,601 KiB) | 760,607 B / 1,244,949 B (~1,216 KiB) | 760,264 B / 1,200,193 B (~1,172 KiB) |
+| Samples ingested (60 s) | 5,199 (86.7/s) | 4,156 (69.3/s) | 4,155 (69.2/s) |
+| `SampleQueue` `dropped` / `coalesced` | 0 / 0 | 0 / 0 | 0 / 0 |
+| Live batches (`pending` at end of 60 s) | 8 (2) | 8 (0) | 6 (0) |
+| Total batches (incl. final flush) / dropped | 11 / 0 | 9 / 0 | 7 / 0 |
+| Avg samples / batch | 472.6 | 461.8 | 593.6 |
+| Gzip wire bytes (avg / max) | 2,976 B / 3,234 B | 2,908 B / 3,319 B | 3,796 B / 4,471 B |
+| Raw JSON bytes (avg) / compression ratio | 7,702 B / 2.59× | 7,365 B / 2.53× | 9,597 B / 2.53× |
+| Gzip encode CPU (avg, host) | 622.9 µs/batch | 664.6 µs/batch | 713.7 µs/batch |
+| Firehose Base64 record (avg / max) | 4,020 B / **4,364 B** (1× 5 KB unit) | 3,932 B / **4,480 B** (1× 5 KB unit) | 5,116 B / **6,016 B** (2× 5 KB unit) |
+| Limiter refusals | 0 | 0 | 0 |
+| Store-and-forward (15 s outage) | — | peak 2 batches (6,425 B), `max_in_60s = 8`, drain 8 s | — |
+
+### Key Takeaways
+
+1. **Staging multiplier tuning mattered:** An initial run with `RAW_STAGING_MULTIPLIER = 4` overestimated the real `dt_ms` + fast-gzip ratio (~2.53–2.59×, not 4×), causing `encode_gzip_chunks` to bisect oversized batches 50/50 into half-full ~2,150 B chunks (15 batches in Profile A, 13 in Profile B). Reducing `RAW_STAGING_MULTIPLIER` to `3` eliminated bisection, cutting batch count by ~27–31% and raising batch density to ~462–473 samples/batch at `~2.9–3.3 KiB` wire.
+2. **Firehose 5 KB billing boundary validated:** Profiles A and B stay comfortably below Amazon Data Firehose's 5,120 B Base64-wrapped record boundary (max `4,480 B` = **1× 5 KB unit**), whereas Profile C (`5,000 B` wire cap) reaches `6,016 B` (**2× Firehose cost**) for only ~29% more samples per batch.
+3. **Deadband keeps 250 industrial tags inside default platform limits:** Deadband filtering cut sample rate by **20%** (`86.7 → 69.3 samples/s`) under synthetic continuous noise, eliminating the live backlog (`live_pending: 2 → 0`) inside the default `10/min` SDK limiter (8/min telemetry budget + 2/min control headroom). No `guard.tf` ceiling increase is required for 250-tag steady-state operation.
+4. **Bundle & PSRAM headroom:** With 250 grouped tags, `u32` wire aliases, and deadbands, the compiled bundle is `6,443 B` (37% headroom inside `10,240 B`). Note that Profile A's host `heap_delta` includes the first-run global allocator pools (~2.6 MiB peak; Profiles B/C settle near ~1.2 MiB host peak, which is well inside ESP32-S3R8's 8 MB Octal PSRAM — hardware internal-DRAM & stack headroom remain to be verified in Phase 4).

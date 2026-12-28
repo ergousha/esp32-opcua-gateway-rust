@@ -35,6 +35,8 @@ struct PendingBatch {
     topic: String,
     qos: QoS,
     payload: Vec<u8>,
+    raw_bytes: usize,
+    sample_count: usize,
 }
 
 struct ActiveStream {
@@ -59,6 +61,10 @@ pub struct Publisher {
     failing: bool,
     dropped_batches: u64,
     published_batches: u64,
+    published_wire_bytes: u64,
+    published_raw_bytes: u64,
+    published_samples: u64,
+    max_wire_batch_bytes: usize,
 }
 
 impl Publisher {
@@ -95,6 +101,10 @@ impl Publisher {
             failing: false,
             dropped_batches: 0,
             published_batches: 0,
+            published_wire_bytes: 0,
+            published_raw_bytes: 0,
+            published_samples: 0,
+            max_wire_batch_bytes: 0,
         }
     }
 
@@ -167,6 +177,26 @@ impl Publisher {
     /// Total batches successfully handed to the MQTT transport.
     pub fn published_batches(&self) -> u64 {
         self.published_batches
+    }
+
+    /// Total gzipped wire bytes successfully published.
+    pub fn published_wire_bytes(&self) -> u64 {
+        self.published_wire_bytes
+    }
+
+    /// Total uncompressed JSON bytes represented by published batches.
+    pub fn published_raw_bytes(&self) -> u64 {
+        self.published_raw_bytes
+    }
+
+    /// Total sample rows represented by published batches.
+    pub fn published_samples(&self) -> u64 {
+        self.published_samples
+    }
+
+    /// Largest gzipped wire batch successfully published so far.
+    pub fn max_wire_batch_bytes(&self) -> usize {
+        self.max_wire_batch_bytes
     }
 
     /// Effective telemetry publishes-per-minute budget after reserving
@@ -251,7 +281,15 @@ impl Publisher {
                     self.last_error_ms = None;
                     self.failing = false;
                     self.published_batches += 1;
-                    log::debug!("published {len} B to {}", item.topic);
+                    self.published_wire_bytes += len as u64;
+                    self.published_raw_bytes += item.raw_bytes as u64;
+                    self.published_samples += item.sample_count as u64;
+                    self.max_wire_batch_bytes = self.max_wire_batch_bytes.max(len);
+                    log::debug!(
+                        "published {len} B (raw {} B) to {}",
+                        item.raw_bytes,
+                        item.topic
+                    );
                 }
                 Err(e) => {
                     // Put it back at the tail and back off to avoid log floods.
@@ -299,45 +337,45 @@ impl Publisher {
         reason: FlushReason,
     ) {
         let count = batch.d.len();
-        let payload = match serde_json::to_vec(&batch) {
-            Ok(p) => p,
+        let limit = max_bytes.min(self.store_forward_max_bytes);
+        let chunks = match batch.encode_gzip_chunks(limit) {
+            Ok(c) => c,
             Err(e) => {
-                log::error!("could not encode telemetry batch: {e}");
+                log::error!("dropping {count}-sample batch: {e}");
                 self.dropped_batches += 1;
                 return;
             }
         };
 
-        let len = payload.len();
-        if len > max_bytes || len > self.store_forward_max_bytes {
-            log::error!(
-                "dropping {count}-sample batch: encoded to {len} B, limit is {} B",
-                max_bytes.min(self.store_forward_max_bytes)
+        for chunk in chunks {
+            let len = chunk.gzip.len();
+            // Evict oldest batches first when the byte cap is reached.
+            while self.pending_bytes + len > self.store_forward_max_bytes {
+                let Some(evicted) = self.pending.pop_front() else {
+                    break;
+                };
+                self.pending_bytes = self.pending_bytes.saturating_sub(evicted.payload.len());
+                self.dropped_batches += 1;
+                log::warn!(
+                    "store-and-forward buffer full ({} B cap); evicted oldest {} B batch",
+                    self.store_forward_max_bytes,
+                    evicted.payload.len()
+                );
+            }
+            log::debug!(
+                "queued {}-sample batch ({reason:?}), {len} B gzip ({} B raw)",
+                chunk.sample_count,
+                chunk.raw_bytes
             );
-            self.dropped_batches += 1;
-            return;
+            self.pending_bytes += len;
+            self.pending.push_back(PendingBatch {
+                topic: topic.clone(),
+                qos,
+                payload: chunk.gzip,
+                raw_bytes: chunk.raw_bytes,
+                sample_count: chunk.sample_count,
+            });
         }
-
-        // Evict oldest batches first when the byte cap is reached.
-        while self.pending_bytes + len > self.store_forward_max_bytes {
-            let Some(evicted) = self.pending.pop_front() else {
-                break;
-            };
-            self.pending_bytes = self.pending_bytes.saturating_sub(evicted.payload.len());
-            self.dropped_batches += 1;
-            log::warn!(
-                "store-and-forward buffer full ({} B cap); evicted oldest {} B batch",
-                self.store_forward_max_bytes,
-                evicted.payload.len()
-            );
-        }
-        log::debug!("queued {count}-sample batch ({reason:?}), {len} B");
-        self.pending_bytes += len;
-        self.pending.push_back(PendingBatch {
-            topic,
-            qos,
-            payload,
-        });
     }
 }
 
@@ -399,7 +437,14 @@ mod tests {
             batch_max_items: 200,
             batch_max_bytes: max_bytes,
             batch_max_age_ms: max_age_ms,
+            max_silence_s: 3_600,
         }
+    }
+
+    fn decode_batch(gz: &[u8]) -> serde_json::Value {
+        assert_eq!(&gz[..2], &[0x1f, 0x8b], "payload must be gzipped");
+        let raw = gateway_core::batcher::decompress_gzip(gz, 64 * 1024).unwrap();
+        serde_json::from_slice(&raw).unwrap()
     }
 
     fn sample(id: u32, ts_ms: i64, value: f64) -> Sample {
@@ -430,8 +475,8 @@ mod tests {
         pubr.flush(&mut mqtt, 900_000);
         let buffered = pubr.pending_batches();
         assert!(
-            buffered >= 80,
-            "expected >=80 buffered batches, got {buffered}"
+            buffered >= 40,
+            "expected >=40 buffered batches, got {buffered}"
         );
         assert!(pubr.pending_bytes() <= STORE_FORWARD_CAP_BYTES);
         assert_eq!(pubr.dropped_batches(), 0);
@@ -449,18 +494,19 @@ mod tests {
         assert_eq!(pubr.published_batches() as usize, buffered);
 
         // First batch delivered after reconnect is the newest, not the oldest.
-        let first_t = serde_json::from_slice::<serde_json::Value>(&mqtt.publishes[0].2).unwrap()
-            ["t"]
-            .as_i64()
-            .unwrap();
-        let last_t = serde_json::from_slice::<serde_json::Value>(&mqtt.publishes.last().unwrap().2)
-            .unwrap()["t"]
+        for (_, _, gz) in &mqtt.publishes {
+            assert_eq!(&gz[..2], &[0x1f, 0x8b]);
+        }
+        let first_t = decode_batch(&mqtt.publishes[0].2)["t"].as_i64().unwrap();
+        let last_t = decode_batch(&mqtt.publishes.last().unwrap().2)["t"]
             .as_i64()
             .unwrap();
         assert!(
             first_t > last_t,
             "expected newest-first drain: {first_t} vs {last_t}"
         );
+        assert!(pubr.published_raw_bytes() > pubr.published_wire_bytes());
+        assert_eq!(pubr.published_samples(), 90 * 80);
 
         for (i, &(ts, _, _)) in mqtt.publishes.iter().enumerate() {
             let in_window = mqtt.publishes[..=i]
@@ -549,16 +595,57 @@ mod tests {
             STORE_FORWARD_CAP_BYTES,
             PublishLimits {
                 publishes_per_minute: 10,
-                max_message_bytes: 120,
+                max_message_bytes: 40,
             },
         );
         let mut mqtt = FakeMqtt::new(true);
-        let samples: Vec<_> = (1..=10u32).map(|id| sample(id, 1_000, 123.456)).collect();
-        pubr.ingest(samples, 1_000);
+        pubr.ingest(vec![sample(1, 1_000, 123.456)], 1_000);
         pubr.flush(&mut mqtt, 1_000);
         assert_eq!(pubr.dropped_batches(), 1);
         assert_eq!(pubr.pending_batches(), 0);
         assert!(mqtt.publishes.is_empty());
+    }
+
+    #[test]
+    fn incompressible_multi_sample_batch_splits_within_limit() {
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next_str = || {
+            let mut s = String::with_capacity(64);
+            for _ in 0..8 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                s.push_str(&format!("{:08x}", seed as u32));
+            }
+            s
+        };
+        let mut pubr = Publisher::with_options(
+            &telemetry("dt/gw/opcua", 500, 1_000),
+            STORE_FORWARD_CAP_BYTES,
+            PublishLimits {
+                publishes_per_minute: 10,
+                max_message_bytes: 400,
+            },
+        );
+        let mut mqtt = FakeMqtt::new(false);
+        let samples: Vec<_> = (1..=20u32)
+            .map(|id| Sample {
+                id,
+                ts_ms: 1_000 + id as i64,
+                value: TagValue::Str(next_str()),
+                status: 0,
+                cfg_v: 1,
+            })
+            .collect();
+        pubr.ingest(samples, 1_000);
+        pubr.flush(&mut mqtt, 1_000);
+        assert_eq!(pubr.dropped_batches(), 0);
+        assert!(pubr.pending_batches() >= 2);
+        for item in &pubr.pending {
+            assert!(item.payload.len() <= 400);
+            let doc = decode_batch(&item.payload);
+            assert!(doc["d"].is_array());
+        }
     }
 
     #[test]

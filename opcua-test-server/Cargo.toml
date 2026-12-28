@@ -19,5 +19,6 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-std", "io-util"] }
 async-opcua-server = "0.19.0"
+async-opcua-core = "0.19.0"
 async-opcua-nodes = "0.19.0"
 async-opcua-types = { version = "0.19.0", default-features = false }

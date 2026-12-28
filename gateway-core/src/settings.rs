@@ -24,6 +24,11 @@ pub const SECURITY_NONE: &str = "None";
 /// batch.
 pub const MAX_BATCH_BYTES: usize = 32 * 1024;
 
+/// Default compressed telemetry batch cap, aligned to Amazon Data Firehose's
+/// 5 KB (5,120 B) per-record rounding boundary after Base64 expansion + JSON
+/// wrapper (`3,700 × 4/3 + ~80 B ≈ 5,013 B < 5,120 B`).
+pub const DEFAULT_BATCH_MAX_BYTES: usize = 3_700;
+
 /// Largest batch actually published, whatever the shadow asks for.
 ///
 /// AWS IoT bills messaging per 5 KB, and the platform SDK refuses payloads
@@ -35,6 +40,13 @@ pub const PUBLISH_BATCH_BYTES: usize = 5_000;
 /// Shortest batch age actually used. The platform SDK admits 10 publishes a
 /// minute for everything on the connection; telemetry gets at most six.
 pub const MIN_PUBLISH_BATCH_AGE_MS: u64 = 10_000;
+
+/// Default periodic refresh interval for silent (steady) active tags, in
+/// seconds (1 hour), so every hourly S3 partition is self-contained.
+pub const DEFAULT_MAX_SILENCE_S: u32 = 3_600;
+
+/// Upper bound on [`TelemetrySettings::max_silence_s`] (24 hours).
+pub const MAX_MAX_SILENCE_S: u32 = 86_400;
 
 /// `state.desired` of the `opcua` named shadow.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +114,10 @@ pub struct TelemetrySettings {
     /// Flush when the oldest buffered sample reaches this age.
     #[serde(default = "default_batch_max_age_ms")]
     pub batch_max_age_ms: u64,
+    /// Re-emit last-known value for active tags silent for this many seconds
+    /// (`0` disables periodic steady-tag checkpoints).
+    #[serde(default = "default_max_silence_s")]
+    pub max_silence_s: u32,
 }
 
 /// Pointer to the tag bundle carried on a retained MQTT topic.
@@ -136,13 +152,16 @@ fn default_qos() -> u8 {
     1
 }
 fn default_batch_max_items() -> usize {
-    200
+    1_000
 }
 fn default_batch_max_bytes() -> usize {
-    PUBLISH_BATCH_BYTES
+    DEFAULT_BATCH_MAX_BYTES
 }
 fn default_batch_max_age_ms() -> u64 {
     60_000
+}
+fn default_max_silence_s() -> u32 {
+    DEFAULT_MAX_SILENCE_S
 }
 
 impl Default for InstanceSettings {
@@ -169,6 +188,7 @@ impl Default for TelemetrySettings {
             batch_max_items: default_batch_max_items(),
             batch_max_bytes: default_batch_max_bytes(),
             batch_max_age_ms: default_batch_max_age_ms(),
+            max_silence_s: default_max_silence_s(),
         }
     }
 }
@@ -361,6 +381,12 @@ impl TelemetrySettings {
             MAX_BATCH_BYTES as u64,
         )?;
         range("batch_max_age_ms", self.batch_max_age_ms, 100, 60_000)?;
+        range(
+            "max_silence_s",
+            self.max_silence_s as u64,
+            0,
+            MAX_MAX_SILENCE_S as u64,
+        )?;
         Ok(())
     }
 }
@@ -457,7 +483,26 @@ mod tests {
         assert_eq!(s.instance.sec_policy, SECURITY_NONE);
         assert_eq!(s.instance.publish_ms, 1_000);
         assert_eq!(s.telemetry.qos, 1);
-        assert_eq!(s.telemetry.batch_max_items, 200);
+        assert_eq!(s.telemetry.batch_max_items, 1_000);
+        assert_eq!(s.telemetry.batch_max_bytes, DEFAULT_BATCH_MAX_BYTES);
+        assert_eq!(s.telemetry.max_silence_s, DEFAULT_MAX_SILENCE_S);
+    }
+
+    #[test]
+    fn max_silence_s_bounds() {
+        let mut s = golden();
+        s.telemetry.max_silence_s = 0;
+        s.validate().unwrap();
+        s.telemetry.max_silence_s = MAX_MAX_SILENCE_S;
+        s.validate().unwrap();
+        s.telemetry.max_silence_s = MAX_MAX_SILENCE_S + 1;
+        assert!(matches!(
+            s.validate(),
+            Err(SettingsError::OutOfRange {
+                field: "max_silence_s",
+                ..
+            })
+        ));
     }
 
     #[test]
