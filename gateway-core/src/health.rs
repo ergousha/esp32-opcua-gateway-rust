@@ -7,9 +7,15 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{DeviceLimits, ESP32S3_LIMITS};
+
 /// How many failed tags are named in `reported`. Enough to diagnose a bad
 /// address; small enough that a wholesale failure still fits in the shadow.
 pub const FAILED_SAMPLE_LEN: usize = 5;
+
+fn default_caps() -> [u32; 2] {
+    ESP32S3_LIMITS.as_caps()
+}
 
 /// Coarse driver state, mirrored into the shadow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +49,9 @@ impl DriverState {
 /// One failed tag, named so the operator can fix the bundle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FailedTag {
+    /// Wire tag alias (`u32`) from the bundle.
+    #[serde(default)]
+    pub id: u32,
     /// Bare address from the bundle.
     pub a: String,
     /// OPC UA StatusCode returned by `CreateMonitoredItems`.
@@ -54,6 +63,9 @@ pub struct FailedTag {
 pub struct Reported {
     /// Firmware version.
     pub fw: String,
+    /// Device capability limits `[max_tags, max_bundle_bytes]`.
+    #[serde(default = "default_caps")]
+    pub caps: [u32; 2],
     /// Applied configuration version, or 0 if none has been applied.
     pub cfg_v: u32,
     /// Current driver state.
@@ -84,10 +96,16 @@ pub struct Reported {
 pub const MAX_ERROR_LEN: usize = 160;
 
 impl Reported {
-    /// Creates a report for a device that has not applied anything yet.
+    /// Creates a report for a device using the default ESP32-S3 limits.
     pub fn new(fw: &str) -> Self {
+        Self::with_limits(fw, ESP32S3_LIMITS)
+    }
+
+    /// Creates a report advertising the given [`DeviceLimits`].
+    pub fn with_limits(fw: &str, limits: DeviceLimits) -> Self {
         Self {
             fw: fw.to_string(),
+            caps: limits.as_caps(),
             cfg_v: 0,
             state: DriverState::Idle,
             applied: 0,
@@ -168,6 +186,7 @@ mod tests {
         let mut r = Reported::new("0.0.1");
         let failures: Vec<_> = (0..100)
             .map(|i| FailedTag {
+                id: i + 1,
                 a: format!("tag{i}"),
                 s: 0x8034_0000,
             })
@@ -189,6 +208,7 @@ mod tests {
             248,
             (0..250)
                 .map(|i| FailedTag {
+                    id: i + 1,
                     a: format!("Chan1.Dev1.Tag{i:04}"),
                     s: 0x8034_0000,
                 })
@@ -200,17 +220,33 @@ mod tests {
 
     #[test]
     fn report_round_trips() {
-        let mut r = Reported::new("0.0.1");
+        let mut r = Reported::with_limits(
+            "0.0.1",
+            DeviceLimits {
+                max_tags: 1_000,
+                max_bundle_bytes: 65_536,
+            },
+        );
         r.cfg_v = 7;
         r.state = DriverState::Running;
         r.set_sync_outcome(
             248,
             vec![FailedTag {
+                id: 12,
                 a: "bad".into(),
                 s: 1,
             }],
         );
-        let back: Reported = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        let encoded = serde_json::to_string(&r).unwrap();
+        assert!(encoded.contains("\"caps\":[1000,65536]"), "{encoded}");
+        let back: Reported = serde_json::from_str(&encoded).unwrap();
         assert_eq!(r, back);
+    }
+
+    #[test]
+    fn missing_caps_defaults_to_esp32s3_limits() {
+        let legacy = r#"{"fw":"0.1.0","cfg_v":0,"state":"idle","applied":0,"failed":0,"srv_publish_ms":0,"dropped":0,"coalesced":0,"last_error":null,"uptime_s":0,"free_heap":0}"#;
+        let parsed: Reported = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.caps, ESP32S3_LIMITS.as_caps());
     }
 }

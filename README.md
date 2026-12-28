@@ -732,6 +732,7 @@ camera interface. Full component list, pinout and dimensions:
 | [`docs/FIRMWARE_INTEGRATION.md`](docs/FIRMWARE_INTEGRATION.md) | Boot sequence, hardware pitfalls and their fixes, re-provisioning. |
 | [`docs/OPCUA_CLIENT_REQUIREMENTS.md`](docs/OPCUA_CLIENT_REQUIREMENTS.md) | OPC UA requirements, the settings and bundle schema, transport limits, memory budget, agreed decisions. |
 | [`docs/OPCUA_INTEGRATION_TEST.md`](docs/OPCUA_INTEGRATION_TEST.md) | Test architecture: unit, loopback and on-device layers, wire contracts, defects found, current status. |
+| [`docs/LOCAL_E2E_AND_WEB_CONFIG_PLAN.md`](docs/LOCAL_E2E_AND_WEB_CONFIG_PLAN.md) | Plan for the local Docker E2E loop, 250-tag performance/deadband testing, `web/` + `cloud/` config manager, and AWS cost gates. |
 | [`docs/HIL_ON_WINDOWS.md`](docs/HIL_ON_WINDOWS.md) | A ready-made prompt for an AI agent to run the full on-device scenario from a Windows PC. |
 | [`certs/README.md`](certs/README.md) | The Amazon root CA, and where the claim identity went. |
 | [`iot-device-sdk`](https://github.com/ergousha/iot-device-sdk) | The platform SDK: enrolment, OTA, the `platform` shadow, the bench console, `ergo`. |

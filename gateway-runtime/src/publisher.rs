@@ -1,0 +1,585 @@
+//! Telemetry publisher with a byte-bounded store-and-forward ring buffer and
+//! guard-safe paced draining via [`PublishLimiter`].
+//!
+//! Batches samples (`gateway_core::batcher`) into encoded payloads held in a
+//! bounded ring buffer (`STORE_FORWARD_CAP_BYTES`, default 512 KiB — designed
+//! for ESP32-S3R8 PSRAM with zero NVS/Flash wear). Each queued batch retains
+//! the MQTT topic and QoS it was collected under so reconfigurations and
+//! disables never lose buffered outage data.
+//!
+//! On reconnect, the newest batch is delivered first so live telemetry stays
+//! current while spare rolling-minute rate-limiter slots drain the outage
+//! backlog without bursting into cloud guard alarms.
+
+use std::collections::VecDeque;
+
+use gateway_core::batcher::{Batch, Batcher, FlushReason, Sample};
+use gateway_core::settings::TelemetrySettings;
+
+use crate::limiter::{PublishLimiter, PublishLimits};
+use crate::mqtt::{MqttTransport, QoS};
+
+/// Default store-and-forward ring-buffer byte cap (512 KiB).
+pub const STORE_FORWARD_CAP_BYTES: usize = 512 * 1024;
+
+/// Minimum spacing between normal live telemetry publishes.
+const MIN_PUBLISH_INTERVAL_MS: i64 = 20;
+
+/// Minimum delay before retrying after a failed MQTT publish.
+const FAILED_PUBLISH_BACKOFF_MS: i64 = 5_000;
+
+/// Rolling 60-second window length in milliseconds.
+const WINDOW_MS: i64 = 60_000;
+
+struct PendingBatch {
+    topic: String,
+    qos: QoS,
+    payload: Vec<u8>,
+}
+
+struct ActiveStream {
+    topic: String,
+    qos: QoS,
+    max_bytes: usize,
+    batcher: Batcher,
+}
+
+/// Batches samples and publishes them under a byte-bounded backlog and paced
+/// rate limit.
+pub struct Publisher {
+    active: Option<ActiveStream>,
+    store_forward_max_bytes: usize,
+    max_message_bytes: usize,
+    backlog_interval_ms: i64,
+    pending: VecDeque<PendingBatch>,
+    pending_bytes: usize,
+    limiter: PublishLimiter,
+    last_publish_ms: Option<i64>,
+    last_error_ms: Option<i64>,
+    failing: bool,
+    dropped_batches: u64,
+    published_batches: u64,
+}
+
+impl Publisher {
+    /// Creates an idle publisher with no active stream until [`Self::configure`]
+    /// is called. Used as a long-lived owner of the store-and-forward queue.
+    pub fn new_idle(store_forward_max_bytes: usize, limits: PublishLimits) -> Self {
+        // Reserve headroom for shadow updates and control-plane traffic when
+        // the overall per-minute budget allows it.
+        let reserved_headroom = if limits.publishes_per_minute > 2 {
+            2
+        } else {
+            0
+        };
+        let telemetry_budget = limits
+            .publishes_per_minute
+            .saturating_sub(reserved_headroom)
+            .max(1);
+        let backlog_interval_ms =
+            (WINDOW_MS / telemetry_budget as i64).max(MIN_PUBLISH_INTERVAL_MS);
+        let effective_limits = PublishLimits {
+            publishes_per_minute: telemetry_budget,
+            max_message_bytes: limits.max_message_bytes,
+        };
+        Self {
+            active: None,
+            store_forward_max_bytes,
+            max_message_bytes: limits.max_message_bytes,
+            backlog_interval_ms,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            limiter: PublishLimiter::new(effective_limits),
+            last_publish_ms: None,
+            last_error_ms: None,
+            failing: false,
+            dropped_batches: 0,
+            published_batches: 0,
+        }
+    }
+
+    /// Creates a publisher configured with `settings`, the default `512 KiB`
+    /// store-and-forward buffer, and platform-default [`PublishLimits`]
+    /// (`10/min`, `5,120 B`).
+    pub fn new(settings: &TelemetrySettings) -> Self {
+        Self::with_options(settings, STORE_FORWARD_CAP_BYTES, PublishLimits::default())
+    }
+
+    /// Creates a publisher with explicit store-and-forward capacity and publish
+    /// rate/size limits.
+    pub fn with_options(
+        settings: &TelemetrySettings,
+        store_forward_max_bytes: usize,
+        limits: PublishLimits,
+    ) -> Self {
+        let mut p = Self::new_idle(store_forward_max_bytes, limits);
+        p.configure(settings, 0);
+        p
+    }
+
+    /// Flushes any previously active batcher into the pending ring under its
+    /// original topic/QoS, then switches to `settings` while preserving the
+    /// queued backlog and limiter state.
+    pub fn configure(&mut self, settings: &TelemetrySettings, now_ms: i64) {
+        self.flush_active(now_ms);
+        self.active = Some(ActiveStream {
+            topic: settings.topic.clone(),
+            qos: match settings.qos {
+                0 => QoS::AtMostOnce,
+                _ => QoS::AtLeastOnce,
+            },
+            max_bytes: settings.batch_max_bytes.min(self.max_message_bytes),
+            batcher: Batcher::new(settings),
+        });
+    }
+
+    /// Flushes any active batcher into the pending ring under its original
+    /// topic/QoS and stops accepting new samples, while allowing queued outage
+    /// batches to keep draining.
+    pub fn disable(&mut self, now_ms: i64) {
+        self.flush_active(now_ms);
+        self.active = None;
+    }
+
+    /// Resets publish failure backoff after MQTT reconnect so draining resumes
+    /// promptly.
+    pub fn on_connected(&mut self) {
+        self.last_error_ms = None;
+        self.failing = false;
+    }
+
+    /// Batches discarded because of encoding error, size cap, or ring-buffer
+    /// eviction.
+    pub fn dropped_batches(&self) -> u64 {
+        self.dropped_batches
+    }
+
+    /// Batches currently buffered awaiting MQTT delivery.
+    pub fn pending_batches(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Total encoded bytes currently buffered awaiting MQTT delivery.
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
+    /// Total batches successfully handed to the MQTT transport.
+    pub fn published_batches(&self) -> u64 {
+        self.published_batches
+    }
+
+    /// Effective telemetry publishes-per-minute budget after reserving
+    /// control-plane headroom.
+    pub fn telemetry_budget_per_min(&self) -> u32 {
+        self.limiter.limits().publishes_per_minute
+    }
+
+    /// Cumulative refusals recorded by the internal telemetry limiter.
+    pub fn limiter_refused(&self) -> u64 {
+        self.limiter.refused_total()
+    }
+
+    /// Feeds samples in, flushing whenever the count, size, or version policy
+    /// fires.
+    pub fn ingest(&mut self, samples: Vec<Sample>, now_ms: i64) {
+        let mut flushed = Vec::new();
+        if let Some(active) = self.active.as_mut() {
+            for sample in samples {
+                if let Some((batch, reason)) = active.batcher.push(sample, now_ms) {
+                    flushed.push((
+                        active.topic.clone(),
+                        active.qos,
+                        active.max_bytes,
+                        batch,
+                        reason,
+                    ));
+                }
+            }
+        }
+        for (topic, qos, max_bytes, batch, reason) in flushed {
+            self.enqueue(topic, qos, max_bytes, batch, reason);
+        }
+    }
+
+    /// Drives age-based flushing and paced send-queue draining. Call on every
+    /// loop turn.
+    pub fn tick(&mut self, client: &mut impl MqttTransport, now_ms: i64) {
+        let aged = self.active.as_mut().and_then(|active| {
+            active
+                .batcher
+                .poll(now_ms)
+                .map(|(b, r)| (active.topic.clone(), active.qos, active.max_bytes, b, r))
+        });
+        if let Some((topic, qos, max_bytes, batch, reason)) = aged {
+            self.enqueue(topic, qos, max_bytes, batch, reason);
+        }
+
+        if let Some(last_err) = self.last_error_ms {
+            if now_ms.saturating_sub(last_err) < FAILED_PUBLISH_BACKOFF_MS {
+                return;
+            }
+        }
+
+        while let Some(back_len) = self.pending.back().map(|b| b.payload.len()) {
+            // Pace backlog draining so reconnect catch-up never bursts into the
+            // cloud guard alarms.
+            let min_interval = if self.pending.len() > 1 {
+                self.backlog_interval_ms
+            } else {
+                MIN_PUBLISH_INTERVAL_MS
+            };
+            if let Some(last) = self.last_publish_ms {
+                if now_ms.saturating_sub(last) < min_interval {
+                    break;
+                }
+            }
+            if self.limiter.can_admit(back_len, now_ms).is_err() {
+                break;
+            }
+            // Send the newest batch first so live telemetry arrives immediately
+            // while spare slots drain older outage batches.
+            let Some(item) = self.pending.pop_back() else {
+                break;
+            };
+            let len = item.payload.len();
+            self.pending_bytes = self.pending_bytes.saturating_sub(len);
+            match client.publish(&item.topic, item.qos, false, &item.payload) {
+                Ok(()) => {
+                    let _ = self.limiter.admit(len, now_ms);
+                    self.last_publish_ms = Some(now_ms);
+                    self.last_error_ms = None;
+                    self.failing = false;
+                    self.published_batches += 1;
+                    log::debug!("published {len} B to {}", item.topic);
+                }
+                Err(e) => {
+                    // Put it back at the tail and back off to avoid log floods.
+                    // Failed publishes never consume a rate-limiter slot.
+                    if self.failing {
+                        log::debug!("telemetry publish still failing: {e:#}");
+                    } else {
+                        log::warn!("telemetry publish failed: {e:#}");
+                        self.failing = true;
+                    }
+                    self.last_error_ms = Some(now_ms);
+                    self.pending_bytes += len;
+                    self.pending.push_back(item);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Flushes whatever is buffered in the batcher and attempts delivery within
+    /// the limiter budget (e.g. during graceful shutdown).
+    pub fn flush(&mut self, client: &mut impl MqttTransport, now_ms: i64) {
+        self.flush_active(now_ms);
+        self.tick(client, now_ms);
+    }
+
+    fn flush_active(&mut self, now_ms: i64) {
+        let flushed = self.active.as_mut().and_then(|active| {
+            active
+                .batcher
+                .flush(now_ms)
+                .map(|(b, r)| (active.topic.clone(), active.qos, active.max_bytes, b, r))
+        });
+        if let Some((topic, qos, max_bytes, batch, reason)) = flushed {
+            self.enqueue(topic, qos, max_bytes, batch, reason);
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        topic: String,
+        qos: QoS,
+        max_bytes: usize,
+        batch: Batch,
+        reason: FlushReason,
+    ) {
+        let count = batch.d.len();
+        let payload = match serde_json::to_vec(&batch) {
+            Ok(p) => p,
+            Err(e) => {
+                log::error!("could not encode telemetry batch: {e}");
+                self.dropped_batches += 1;
+                return;
+            }
+        };
+
+        let len = payload.len();
+        if len > max_bytes || len > self.store_forward_max_bytes {
+            log::error!(
+                "dropping {count}-sample batch: encoded to {len} B, limit is {} B",
+                max_bytes.min(self.store_forward_max_bytes)
+            );
+            self.dropped_batches += 1;
+            return;
+        }
+
+        // Evict oldest batches first when the byte cap is reached.
+        while self.pending_bytes + len > self.store_forward_max_bytes {
+            let Some(evicted) = self.pending.pop_front() else {
+                break;
+            };
+            self.pending_bytes = self.pending_bytes.saturating_sub(evicted.payload.len());
+            self.dropped_batches += 1;
+            log::warn!(
+                "store-and-forward buffer full ({} B cap); evicted oldest {} B batch",
+                self.store_forward_max_bytes,
+                evicted.payload.len()
+            );
+        }
+        log::debug!("queued {count}-sample batch ({reason:?}), {len} B");
+        self.pending_bytes += len;
+        self.pending.push_back(PendingBatch {
+            topic,
+            qos,
+            payload,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+    use gateway_core::value::TagValue;
+
+    use super::*;
+
+    struct FakeMqtt {
+        online: bool,
+        publishes: Vec<(i64, String, Vec<u8>)>,
+        attempts: usize,
+        now_ms: i64,
+    }
+
+    impl FakeMqtt {
+        fn new(online: bool) -> Self {
+            Self {
+                online,
+                publishes: Vec::new(),
+                attempts: 0,
+                now_ms: 0,
+            }
+        }
+    }
+
+    impl MqttTransport for FakeMqtt {
+        fn publish(
+            &mut self,
+            topic: &str,
+            _qos: QoS,
+            _retain: bool,
+            payload: &[u8],
+        ) -> anyhow::Result<()> {
+            self.attempts += 1;
+            if !self.online {
+                return Err(anyhow!("offline"));
+            }
+            self.publishes
+                .push((self.now_ms, topic.to_string(), payload.to_vec()));
+            Ok(())
+        }
+
+        fn subscribe(&mut self, _topic: &str, _qos: QoS) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn unsubscribe(&mut self, _topic: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn telemetry(topic: &str, max_bytes: usize, max_age_ms: u64) -> TelemetrySettings {
+        TelemetrySettings {
+            topic: topic.into(),
+            qos: 1,
+            batch_max_items: 200,
+            batch_max_bytes: max_bytes,
+            batch_max_age_ms: max_age_ms,
+        }
+    }
+
+    fn sample(id: u32, ts_ms: i64, value: f64) -> Sample {
+        Sample {
+            id,
+            ts_ms,
+            value: TagValue::F64(value),
+            status: 0,
+            cfg_v: 1,
+        }
+    }
+
+    #[test]
+    fn retains_15_min_outage_in_512k_buffer_and_drains_newest_first_paced() {
+        let mut pubr = Publisher::new(&telemetry("dt/gw/opcua", 4_000, 10_000));
+        assert_eq!(pubr.telemetry_budget_per_min(), 8);
+        let mut mqtt = FakeMqtt::new(false);
+
+        for step in 0..90i64 {
+            let now = step * 10_000;
+            mqtt.now_ms = now;
+            let samples: Vec<_> = (1..=80u32)
+                .map(|id| sample(id, now, step as f64 + id as f64 * 0.1))
+                .collect();
+            pubr.ingest(samples, now);
+            pubr.tick(&mut mqtt, now);
+        }
+        pubr.flush(&mut mqtt, 900_000);
+        let buffered = pubr.pending_batches();
+        assert!(
+            buffered >= 80,
+            "expected >=80 buffered batches, got {buffered}"
+        );
+        assert!(pubr.pending_bytes() <= STORE_FORWARD_CAP_BYTES);
+        assert_eq!(pubr.dropped_batches(), 0);
+        assert!(mqtt.publishes.is_empty());
+
+        mqtt.online = true;
+        pubr.on_connected();
+        let mut t = 900_000i64;
+        while pubr.pending_batches() > 0 && t < 2_500_000 {
+            mqtt.now_ms = t;
+            pubr.tick(&mut mqtt, t);
+            t += 1_000;
+        }
+        assert_eq!(pubr.pending_batches(), 0);
+        assert_eq!(pubr.published_batches() as usize, buffered);
+
+        // First batch delivered after reconnect is the newest, not the oldest.
+        let first_t = serde_json::from_slice::<serde_json::Value>(&mqtt.publishes[0].2).unwrap()
+            ["t"]
+            .as_i64()
+            .unwrap();
+        let last_t = serde_json::from_slice::<serde_json::Value>(&mqtt.publishes.last().unwrap().2)
+            .unwrap()["t"]
+            .as_i64()
+            .unwrap();
+        assert!(
+            first_t > last_t,
+            "expected newest-first drain: {first_t} vs {last_t}"
+        );
+
+        for (i, &(ts, _, _)) in mqtt.publishes.iter().enumerate() {
+            let in_window = mqtt.publishes[..=i]
+                .iter()
+                .filter(|&&(prev, _, _)| ts - prev < 60_000)
+                .count();
+            assert!(
+                in_window <= 8,
+                "burst of {in_window} publishes in rolling 60 s window at t={ts}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconfig_and_disable_preserve_buffered_backlog_with_original_topic() {
+        let mut pubr = Publisher::new_idle(STORE_FORWARD_CAP_BYTES, PublishLimits::default());
+        let mut mqtt = FakeMqtt::new(false);
+
+        pubr.configure(&telemetry("dt/gw/old", 4_000, 10_000), 1_000);
+        pubr.ingest(vec![sample(1, 1_000, 1.0)], 1_000);
+        pubr.configure(&telemetry("dt/gw/new", 4_000, 10_000), 2_000);
+        assert_eq!(pubr.pending_batches(), 1);
+
+        pubr.ingest(vec![sample(2, 2_000, 2.0)], 2_000);
+        pubr.disable(3_000);
+        assert_eq!(pubr.pending_batches(), 2);
+
+        // Drain once back online; both batches go out on their original topics.
+        mqtt.online = true;
+        pubr.on_connected();
+        pubr.tick(&mut mqtt, 4_000);
+        pubr.tick(&mut mqtt, 12_000);
+        assert_eq!(pubr.pending_batches(), 0);
+        let topics: Vec<&str> = mqtt.publishes.iter().map(|(_, t, _)| t.as_str()).collect();
+        assert_eq!(topics, vec!["dt/gw/new", "dt/gw/old"]);
+    }
+
+    #[test]
+    fn failed_publish_backs_off_instead_of_retrying_every_tick() {
+        let mut pubr = Publisher::new(&telemetry("dt/gw/opcua", 4_000, 1_000));
+        let mut mqtt = FakeMqtt::new(false);
+        pubr.ingest(vec![sample(1, 1_000, 1.0)], 1_000);
+        pubr.flush(&mut mqtt, 1_000);
+        assert_eq!(mqtt.attempts, 1);
+
+        for step in 1..200i64 {
+            let now = 1_000 + step * 50;
+            mqtt.now_ms = now;
+            pubr.tick(&mut mqtt, now);
+        }
+        // Over 10 seconds with 5 s backoff: at most 3 attempts total.
+        assert!(
+            mqtt.attempts <= 3,
+            "expected <= 3 attempts in 10 s offline, got {}",
+            mqtt.attempts
+        );
+    }
+
+    #[test]
+    fn oldest_batches_are_evicted_when_byte_cap_is_exceeded() {
+        let mut pubr = Publisher::with_options(
+            &telemetry("dt/gw/opcua", 1_000, 100),
+            600,
+            PublishLimits {
+                publishes_per_minute: 10,
+                max_message_bytes: 5_120,
+            },
+        );
+        let mut mqtt = FakeMqtt::new(false);
+        for i in 1..=20i64 {
+            let now = i * 1_000;
+            mqtt.now_ms = now;
+            let samples: Vec<_> = (1..=10u32).map(|id| sample(id, now, i as f64)).collect();
+            pubr.ingest(samples, now);
+            pubr.flush(&mut mqtt, now);
+        }
+        assert!(pubr.dropped_batches() > 0);
+        assert!(pubr.pending_bytes() <= 600);
+        assert!(pubr.pending_batches() > 0);
+    }
+
+    #[test]
+    fn oversized_batch_is_dropped_without_entering_queue() {
+        let mut pubr = Publisher::with_options(
+            &telemetry("dt/gw/opcua", 1_000, 1_000),
+            STORE_FORWARD_CAP_BYTES,
+            PublishLimits {
+                publishes_per_minute: 10,
+                max_message_bytes: 120,
+            },
+        );
+        let mut mqtt = FakeMqtt::new(true);
+        let samples: Vec<_> = (1..=10u32).map(|id| sample(id, 1_000, 123.456)).collect();
+        pubr.ingest(samples, 1_000);
+        pubr.flush(&mut mqtt, 1_000);
+        assert_eq!(pubr.dropped_batches(), 1);
+        assert_eq!(pubr.pending_batches(), 0);
+        assert!(mqtt.publishes.is_empty());
+    }
+
+    #[test]
+    fn flush_respects_rate_limit_on_reconfig_and_disable() {
+        let mut pubr = Publisher::with_options(
+            &telemetry("dt/gw/opcua", 2_000, 1_000),
+            STORE_FORWARD_CAP_BYTES,
+            PublishLimits {
+                publishes_per_minute: 4,
+                max_message_bytes: 5_120,
+            },
+        );
+        assert_eq!(pubr.telemetry_budget_per_min(), 2);
+        let mut mqtt = FakeMqtt::new(true);
+        for i in 0..5i64 {
+            let now = 1_000 + i * 100;
+            mqtt.now_ms = now;
+            pubr.ingest(vec![sample(1, now, i as f64)], now);
+            pubr.flush(&mut mqtt, now);
+        }
+        assert!(mqtt.publishes.len() <= 2);
+        assert!(pubr.pending_batches() >= 3);
+    }
+}

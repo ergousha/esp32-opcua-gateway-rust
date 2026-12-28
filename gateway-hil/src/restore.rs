@@ -1001,7 +1001,7 @@ mod tests {
     /// namespace, no `ns_uri`, a numeric-id group, a deadband, and a field
     /// the firmware does not own.
     fn pre_run_bundle() -> Vec<u8> {
-        br#"{"v":8,"g":[{"r":500,"d":0.5,"a":["Boiler.Temp","Boiler.Pressure"]},{"r":2000,"i":"i","a":["4711"]}]}"#
+        br#"{"v":8,"g":[{"r":500,"d":0.5,"id":[1,2],"a":["Boiler.Temp","Boiler.Pressure"]},{"r":2000,"i":"i","id":[3],"a":["4711"]}]}"#
             .to_vec()
     }
 

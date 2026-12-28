@@ -1,0 +1,49 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./docker/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+    restart: unless-stopped
+
+  opcua-test-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/usr/local/bin/opcua-test-server"]
+    command: ["--bind", "0.0.0.0", "--port", "4855", "--host", "opcua-test-server"]
+    ports:
+      - "127.0.0.1:4855:4855"
+    stdin_open: true
+    restart: unless-stopped
+
+  gateway-host:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - "run"
+      - "--thing"
+      - "local-gw"
+      - "--mqtt-host"
+      - "mosquitto"
+      - "--mqtt-port"
+      - "1883"
+      - "--state-dir"
+      - "/var/lib/gateway-host"
+      - "--metrics-port"
+      - "8081"
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - gateway-state:/var/lib/gateway-host
+    depends_on:
+      - mosquitto
+      - opcua-test-server
+    restart: unless-stopped
+
+volumes:
+  mosquitto-data:
+  gateway-state:

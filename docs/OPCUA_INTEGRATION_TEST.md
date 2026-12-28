@@ -1163,9 +1163,14 @@ taken is trimming the OPC UA buffers further (`MAX_MESSAGE_SIZE` 16 K → 8 K,
 `MAX_CHUNK_SIZE` 8 K → 4 K), which pushes further below the §D5 250-tag cap.
 Shrinking `MBEDTLS_SSL_IN_CONTENT_LEN` was considered and rejected — see §8.8.
 
-> There is no PSRAM on this board. `espflash board-info` reports only
-> "Embedded Flash", and `OPCUA_CLIENT_REQUIREMENTS.md` §D5 states the cap is for
-> "the current no-PSRAM build". Buying headroom in hardware is not an option.
+> **Historical note (corrected):** `espflash board-info` previously misled this
+> conclusion by reporting only `"Embedded Flash"`. Direct eFuse inspection via
+> `esptool.py flash_id` on the Waveshare ESP32-S3-ETH (`ESP32-S3R8`) confirmed
+> **`Embedded PSRAM 8MB (AP_3v3)`** (Octal PSRAM). Enabling `CONFIG_SPIRAM=y` +
+> `CONFIG_SPIRAM_MODE_OCT=y` in `sdkconfig.defaults` passed `SPI SRAM memory test OK`
+> and raised boot-time `free_heap` to **`8,579,232 B`** (with 64 KiB internal DRAM
+> reserved for DMA/stacks). The findings above remain valid as the historical
+> no-PSRAM baseline.
 
 ### 9.5 OPEN — `failed_sample` shape contradicts the spec
 

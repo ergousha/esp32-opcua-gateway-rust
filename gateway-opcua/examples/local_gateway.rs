@@ -101,7 +101,8 @@ fn bundle_bytes(args: &Args) -> Result<Vec<u8>> {
         return std::fs::read(path).with_context(|| format!("reading {path}"));
     }
     if !args.tags.is_empty() {
-        let doc = json!({ "v": 1, "g": [{ "r": args.rate.unwrap_or(FAST_MS), "a": args.tags }] });
+        let ids: Vec<u32> = (1..=args.tags.len() as u32).collect();
+        let doc = json!({ "v": 1, "g": [{ "r": args.rate.unwrap_or(FAST_MS), "id": ids, "a": args.tags }] });
         return Ok(serde_json::to_vec(&doc)?);
     }
     Ok(documents::bundle(THING, 1, &catalogue::tags()).payload)
@@ -139,7 +140,7 @@ fn print_health(r: &Reported) {
     let failed: Vec<String> = r
         .failed_sample
         .iter()
-        .map(|f| format!("{} {:#010x}", f.a, f.s))
+        .map(|f| format!("#{} {} {:#010x}", f.id, f.a, f.s))
         .collect();
     eprintln!(
         "[health] state={} cfg_v={} applied={} failed={}{}{}",

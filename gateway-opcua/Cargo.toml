@@ -23,8 +23,11 @@ async-opcua-client = { version = "0.19.0", default-features = false }
 async-opcua-types = { version = "0.19.0", default-features = false }
 gateway-core = { path = "../gateway-core" }
 
+[target.'cfg(not(target_os = "espidf"))'.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [dev-dependencies]
 opcua-test-server = { path = "../opcua-test-server" }
-serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }

@@ -42,11 +42,11 @@ jobs:
             "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
             --jq '.[].filename')"
 
-          # The firmware links gateway-core and gateway-opcua, so
-          # changes there rebuild it too.
+          # The firmware links gateway-core, gateway-runtime, and gateway-opcua,
+          # so changes there rebuild it too.
           while IFS= read -r path; do
             case "$path" in
-              src/*|platform.toml|gateway-core/*|gateway-opcua/*|crates/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|sdkconfig.defaults|partitions.csv|certs/AmazonRootCA1.pem)
+              src/*|platform.toml|gateway-core/*|gateway-runtime/*|gateway-opcua/*|crates/*|Cargo.toml|Cargo.lock|build.rs|.cargo/*|rust-toolchain.toml|sdkconfig.defaults|partitions.csv|certs/AmazonRootCA1.pem)
                 echo "firmware=true" >> "$GITHUB_OUTPUT"
                 exit 0
                 ;;
@@ -74,6 +74,7 @@ jobs:
         uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
         with:
           buildtargets: esp32s3
+          version: "1.97.0.0"
           ldproxy: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -112,7 +113,7 @@ jobs:
       # rust-toolchain.toml pins Espressif's fork for the firmware; the host
       # crates build on upstream stable.
       RUSTUP_TOOLCHAIN: stable
-      HOST_CRATES: -p gateway-core -p gateway-opcua -p opcua-test-server -p gateway-hil
+      HOST_CRATES: -p gateway-core -p gateway-runtime -p gateway-opcua -p opcua-test-server -p gateway-hil -p gateway-host
     steps:
       - name: Check changed paths
         id: filter
@@ -126,7 +127,7 @@ jobs:
 
           while IFS= read -r path; do
             case "$path" in
-              gateway-core/*|gateway-opcua/*|opcua-test-server/*|gateway-hil/*|crates/*|Cargo.toml|Cargo.lock|.cargo/*|.github/workflows/ci.yml)
+              gateway-core/*|gateway-runtime/*|gateway-opcua/*|opcua-test-server/*|gateway-hil/*|gateway-host/*|crates/*|Cargo.toml|Cargo.lock|.cargo/*|.github/workflows/ci.yml)
                 echo "host=true" >> "$GITHUB_OUTPUT"
                 exit 0
                 ;;
