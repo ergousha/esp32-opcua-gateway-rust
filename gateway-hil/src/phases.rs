@@ -671,7 +671,9 @@ async fn reconfig(ctx: &mut Ctx) -> Result<PhaseResult> {
         "telemetry is re-stamped with v2 and drops the removed tags",
         !batches.is_empty()
             && versions.iter().all(|v| *v == 2)
-            && !rows.keys().any(|a| a.starts_with("Line2.")),
+            && !rows
+                .keys()
+                .any(|a| a.starts_with("Line2.") || a.starts_with("unknown#")),
         format!(
             "{} batches, versions={versions:?}, addresses={:?}",
             batches.len(),

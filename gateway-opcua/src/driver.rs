@@ -63,7 +63,7 @@ pub(crate) async fn run(
             if let Some(session) = running.take() {
                 session.close().await;
             }
-            set_state(&shared, DriverState::Idle);
+            enter_idle(&shared);
             match commands.recv().await {
                 Some(cmd) => {
                     apply(cmd, &mut desired, &mut commands);
@@ -104,6 +104,14 @@ pub(crate) async fn run(
             }
             Err(e) => e,
         };
+
+        if let Ok(cmd) = commands.try_recv() {
+            apply(cmd, &mut desired, &mut commands);
+            if desired.is_none() {
+                backoff.reset();
+                continue;
+            }
+        }
 
         let delay = backoff.next_delay_ms();
         log::error!(
@@ -174,6 +182,24 @@ impl Session {
         self.synced.live.store(false, Ordering::SeqCst);
         self.connection.shutdown().await;
     }
+}
+
+fn enter_idle(shared: &Shared) {
+    shared.with_reported(|r| {
+        if r.state != DriverState::Idle {
+            log::info!(
+                "OPC UA driver: {} -> {}",
+                r.state.as_str(),
+                DriverState::Idle.as_str()
+            );
+            r.state = DriverState::Idle;
+        }
+        r.applied = 0;
+        r.failed = 0;
+        r.failed_sample.clear();
+        r.srv_publish_ms = 0;
+        r.last_error = None;
+    });
 }
 
 fn set_state(shared: &Shared, state: DriverState) {

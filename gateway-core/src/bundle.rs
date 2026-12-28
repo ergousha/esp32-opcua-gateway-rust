@@ -44,6 +44,9 @@ pub struct TagGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub i: Option<IdType>,
     /// Monotonic per-device wire tag aliases (`>= 1`), parallel to `a`.
+    /// Omitted in legacy pre-alias bundles, in which case deterministic
+    /// 1-based aliases are assigned in bundle order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub id: Vec<u32>,
     /// Bare tag addresses.
     pub a: Vec<String>,
@@ -242,12 +245,15 @@ pub fn expand_with_limits(
     default_id_type: IdType,
     limits: DeviceLimits,
 ) -> Result<Vec<TagSpec>, BundleError> {
-    for group in &bundle.g {
-        if group.id.len() != group.a.len() {
-            return Err(BundleError::IdCountMismatch {
-                ids: group.id.len(),
-                addresses: group.a.len(),
-            });
+    let all_omitted = bundle.g.iter().all(|g| g.id.is_empty());
+    if !all_omitted {
+        for group in &bundle.g {
+            if group.id.len() != group.a.len() {
+                return Err(BundleError::IdCountMismatch {
+                    ids: group.id.len(),
+                    addresses: group.a.len(),
+                });
+            }
         }
     }
 
@@ -266,6 +272,7 @@ pub fn expand_with_limits(
     let mut seen_ids: HashSet<u32> = HashSet::with_capacity(total);
     let mut seen_addrs: HashSet<&str> = HashSet::with_capacity(total);
     let mut out = Vec::with_capacity(total);
+    let mut next_legacy_id: u32 = 1;
 
     for group in &bundle.g {
         if !(MIN_SCAN_RATE_MS..=MAX_SCAN_RATE_MS).contains(&group.r) {
@@ -273,7 +280,14 @@ pub fn expand_with_limits(
         }
         let id_type = group.i.unwrap_or(default_id_type);
 
-        for (&id, address) in group.id.iter().zip(&group.a) {
+        for (idx, address) in group.a.iter().enumerate() {
+            let id = if all_omitted {
+                let id = next_legacy_id;
+                next_legacy_id = next_legacy_id.saturating_add(1);
+                id
+            } else {
+                group.id[idx]
+            };
             if id == 0 {
                 return Err(BundleError::ZeroTagId);
             }
@@ -419,6 +433,46 @@ mod tests {
             Err(BundleError::TooLarge {
                 len: MAX_BUNDLE_BYTES + 1,
                 max: MAX_BUNDLE_BYTES
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_bundle_without_ids_assigns_deterministic_aliases() {
+        let raw = br#"{"v":7,"g":[{"r":1000,"a":["slow","mid"]},{"r":250,"a":["fast"]}]}"#;
+        let cfg = cfg_for(raw, 7, 3);
+        let tags = parse_and_verify(raw, &cfg, 2, IdType::S).unwrap();
+        assert_eq!(tags.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(tags[0].address, "slow");
+        assert_eq!(tags[2].address, "fast");
+    }
+
+    #[test]
+    fn mixed_bundle_with_partial_ids_is_refused() {
+        let b = TagBundle {
+            v: 1,
+            g: vec![
+                TagGroup {
+                    r: 1000,
+                    d: None,
+                    i: None,
+                    id: vec![1],
+                    a: vec!["a".into()],
+                },
+                TagGroup {
+                    r: 250,
+                    d: None,
+                    i: None,
+                    id: vec![],
+                    a: vec!["b".into()],
+                },
+            ],
+        };
+        assert_eq!(
+            expand(&b, 2, IdType::S),
+            Err(BundleError::IdCountMismatch {
+                ids: 0,
+                addresses: 1
             })
         );
     }

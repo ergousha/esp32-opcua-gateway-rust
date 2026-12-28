@@ -97,9 +97,11 @@ fn run() -> Result<()> {
     // nearly gone and the allocation aborts the process instead of failing
     // softly. Paid here, it is paid out of ~230 kB rather than out of nothing.
     gateway_opcua::preload_types();
-    log::info!("OPC UA type table preloaded; free heap {}", unsafe {
-        esp_idf_svc::sys::esp_get_free_heap_size()
-    });
+    log::info!(
+        "OPC UA type table preloaded; internal free heap {}, total free heap {}",
+        unsafe { esp_idf_svc::sys::heap_caps_get_free_size(esp_idf_svc::sys::MALLOC_CAP_INTERNAL) },
+        unsafe { esp_idf_svc::sys::esp_get_free_heap_size() }
+    );
 
     let peripherals = Peripherals::take()?;
     let sysloop = EspSystemEventLoop::take()?;

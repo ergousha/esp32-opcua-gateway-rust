@@ -21,6 +21,7 @@ pub enum MqttEvent {
 pub struct RumqttcTransport {
     client: AsyncClient,
     connected: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     limiter: Arc<Mutex<PublishLimiter>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -36,13 +37,16 @@ impl RumqttcTransport {
     ) -> (Self, UnboundedReceiver<MqttEvent>, JoinHandle<()>) {
         let mut opts = MqttOptions::new(client_id, host, port);
         opts.set_keep_alive(Duration::from_secs(30));
-        let packet_cap = max_packet_bytes.max(65_536);
+        // Reserve headroom for the MQTT topic and fixed/variable headers.
+        let packet_cap = max_packet_bytes.saturating_add(1_024).max(65_536 + 1_024);
         opts.set_max_packet_size(packet_cap, packet_cap);
 
         let (client, mut eventloop) = AsyncClient::new(opts, 128);
         let (tx, rx) = mpsc::unbounded_channel();
         let connected = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
         let connected_task = Arc::clone(&connected);
+        let shutting_down_task = Arc::clone(&shutting_down);
 
         let task = tokio::spawn(async move {
             loop {
@@ -57,15 +61,27 @@ impl RumqttcTransport {
                             data: p.payload.to_vec(),
                         });
                     }
+                    Ok(Event::Outgoing(rumqttc::Outgoing::Disconnect))
+                        if shutting_down_task.load(Ordering::SeqCst) =>
+                    {
+                        connected_task.store(false, Ordering::SeqCst);
+                        break;
+                    }
                     Ok(Event::Incoming(Incoming::Disconnect)) => {
                         if connected_task.swap(false, Ordering::SeqCst) {
                             let _ = tx.send(MqttEvent::Disconnected);
+                        }
+                        if shutting_down_task.load(Ordering::SeqCst) {
+                            break;
                         }
                     }
                     Ok(_) => {}
                     Err(e) => {
                         if connected_task.swap(false, Ordering::SeqCst) {
                             let _ = tx.send(MqttEvent::Disconnected);
+                        }
+                        if shutting_down_task.load(Ordering::SeqCst) {
+                            break;
                         }
                         log::warn!("MQTT eventloop error: {e}; retrying in 2 s");
                         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -77,6 +93,7 @@ impl RumqttcTransport {
         let transport = Self {
             client,
             connected,
+            shutting_down,
             limiter: Arc::new(Mutex::new(PublishLimiter::new(limits))),
             clock,
         };
@@ -85,6 +102,17 @@ impl RumqttcTransport {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Requests a clean MQTT DISCONNECT and waits up to `timeout` for the
+    /// event loop to flush queued packets before aborting it.
+    pub async fn disconnect_and_drain(&mut self, mut task: JoinHandle<()>, timeout: Duration) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.client.disconnect().await;
+        if tokio::time::timeout(timeout, &mut task).await.is_err() {
+            log::warn!("MQTT drain timed out after {timeout:?}; aborting event loop");
+            task.abort();
+        }
     }
 
     pub fn limiter_snapshot(&self, now_ms: i64) -> (u32, u64) {

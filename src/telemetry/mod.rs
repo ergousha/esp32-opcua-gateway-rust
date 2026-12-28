@@ -24,7 +24,9 @@ use esp_idf_svc::hal::task::thread::ThreadSpawnConfiguration;
 use gateway_core::health::DriverState;
 use gateway_core::ESP32S3_LIMITS;
 use gateway_opcua::Client;
-use gateway_runtime::{ConfigPlane, ConfigUpdate, Publisher};
+use gateway_runtime::{
+    ConfigPlane, ConfigUpdate, PublishLimits, Publisher, STORE_FORWARD_CAP_BYTES,
+};
 
 use crate::mqtt_util::SdkMqtt;
 use crate::settings_store::SettingsStore;
@@ -59,14 +61,19 @@ pub fn run(mut session: Session) -> Result<()> {
         session.thing_name(),
         opcua.clone(),
         ESP32S3_LIMITS,
-        Box::new(|| unsafe { esp_idf_svc::sys::esp_get_free_heap_size() }),
+        // Report internal DRAM (DMA/stacks/TLS), not total heap with 8 MB PSRAM.
+        Box::new(|| InternalHeap::now().free as u32),
     );
     let mut store = SettingsStore::new().context("opening the OPC UA settings store")?;
 
+    let mut mqtt_connected = true;
     config_plane.bootstrap(&store);
-    config_plane.start(&mut SdkMqtt(session.client()))?;
+    config_plane.start(&mut SdkMqtt {
+        mqtt: session.client(),
+        connected: mqtt_connected,
+    })?;
 
-    let mut publisher: Option<Publisher> = None;
+    let mut publisher = Publisher::new_idle(STORE_FORWARD_CAP_BYTES, PublishLimits::default());
     let mut last_tick = 0i64;
     let mut stack_probe = StackProbe::new();
     let mut telemetry_on = false;
@@ -74,17 +81,31 @@ pub fn run(mut session: Session) -> Result<()> {
     loop {
         match session.poll(Duration::from_millis(TICK_MS as u64)) {
             Some(Event::Connected) => {
+                mqtt_connected = true;
+                publisher.on_connected();
                 // Subscriptions do not survive a dropped session, and the
                 // shadow response is not retained, so the plane restarts.
-                if let Err(e) = config_plane.start(&mut SdkMqtt(session.client())) {
+                if let Err(e) = config_plane.start(&mut SdkMqtt {
+                    mqtt: session.client(),
+                    connected: mqtt_connected,
+                }) {
                     log::error!("could not restore shadow subscriptions: {e:#}");
                 }
             }
             Some(Event::Disconnected) => {
-                log::warn!("MQTT connection lost; the platform SDK reconnects");
+                mqtt_connected = false;
+                log::warn!("MQTT connection lost; buffering telemetry in PSRAM ring");
             }
             Some(Event::Message { topic, data }) => {
-                config_plane.handle(&topic, &data, &mut SdkMqtt(session.client()), &mut store);
+                config_plane.handle(
+                    &topic,
+                    &data,
+                    &mut SdkMqtt {
+                        mqtt: session.client(),
+                        connected: mqtt_connected,
+                    },
+                    &mut store,
+                );
             }
             Some(Event::Restart) => device_sdk::restart_into_update(),
             None => {}
@@ -98,11 +119,6 @@ pub fn run(mut session: Session) -> Result<()> {
 
         match config_plane.take_update() {
             Some(ConfigUpdate::Applied(settings)) => {
-                // Flush under the old policy first, otherwise samples collected
-                // for the previous version go out stamped with the new one.
-                if let Some(mut old) = publisher.take() {
-                    old.flush(&mut SdkMqtt(session.client()), now);
-                }
                 let telemetry = settings.telemetry.effective();
                 log::info!(
                     "telemetry -> {} (qos {}, <={} items, <={} B, <={} ms)",
@@ -112,13 +128,11 @@ pub fn run(mut session: Session) -> Result<()> {
                     telemetry.batch_max_bytes,
                     telemetry.batch_max_age_ms
                 );
-                publisher = Some(Publisher::new(&telemetry));
+                publisher.configure(&telemetry, now);
             }
             Some(ConfigUpdate::Disabled) => {
-                if let Some(mut old) = publisher.take() {
-                    old.flush(&mut SdkMqtt(session.client()), now);
-                }
-                log::info!("telemetry publisher stopped (OPC UA disabled)");
+                publisher.disable(now);
+                log::info!("telemetry stream stopped (OPC UA disabled); draining backlog");
             }
             None => {}
         }
@@ -131,13 +145,25 @@ pub fn run(mut session: Session) -> Result<()> {
             log::info!("telemetry {}", if telemetry_on { "on" } else { "off" });
         }
         let samples = opcua.drain(DRAIN_CHUNK);
-        if let (true, Some(publisher)) = (telemetry_on, publisher.as_mut()) {
+        if telemetry_on {
             publisher.ingest(samples, now);
-            publisher.tick(&mut SdkMqtt(session.client()), now);
+            publisher.tick(
+                &mut SdkMqtt {
+                    mqtt: session.client(),
+                    connected: mqtt_connected,
+                },
+                now,
+            );
         }
 
-        update_counters(&opcua, publisher.as_ref());
-        config_plane.report(&mut SdkMqtt(session.client()), now);
+        update_counters(&opcua, &publisher);
+        config_plane.report(
+            &mut SdkMqtt {
+                mqtt: session.client(),
+                connected: mqtt_connected,
+            },
+            now,
+        );
         stack_probe.check();
     }
 }
@@ -301,9 +327,9 @@ fn log_stack_placement(before: InternalHeap) {
     );
 }
 
-fn update_counters(opcua: &Client, publisher: Option<&Publisher>) {
+fn update_counters(opcua: &Client, publisher: &Publisher) {
     let (dropped, coalesced) = opcua.queue_counters();
-    let dropped = dropped + publisher.map_or(0, |p| p.dropped_batches());
+    let dropped = dropped + publisher.dropped_batches();
     opcua.update_reported(|r| {
         r.dropped = dropped;
         r.coalesced = coalesced;

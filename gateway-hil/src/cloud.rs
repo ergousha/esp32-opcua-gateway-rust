@@ -330,7 +330,8 @@ pub fn newest_timestamp_ms(metadata: &Value) -> Option<i64> {
 /// Flattens telemetry batches into `{address: [row, …]}`.
 ///
 /// A row is `[id_u32, dt_ms, value]`, with an optional 4th element carrying
-/// the StatusCode when it is not Good (§4.3).
+/// the StatusCode when it is not Good (§4.3). IDs absent from `id_map` are
+/// kept under `unknown#<id>` so callers notice leaked removed tags.
 pub fn rows_by_address(
     batches: &[Value],
     id_map: &BTreeMap<u32, &str>,
@@ -340,11 +341,11 @@ pub fn rows_by_address(
         for row in batch["d"].as_array().into_iter().flatten() {
             let Some(row) = row.as_array() else { continue };
             if let Some(id) = row.first().and_then(Value::as_u64) {
-                if let Some(&address) = id_map.get(&(id as u32)) {
-                    out.entry(address.to_string())
-                        .or_default()
-                        .push(row.clone());
-                }
+                let key = id_map
+                    .get(&(id as u32))
+                    .map(|addr| (*addr).to_string())
+                    .unwrap_or_else(|| format!("unknown#{id}"));
+                out.entry(key).or_default().push(row.clone());
             }
         }
     }
@@ -373,7 +374,7 @@ mod tests {
         id_map.insert(1, "a");
         id_map.insert(2, "b");
         let batches = vec![
-            json!({"t": 1, "v": 1, "d": [[1, 0, 1.0], [2, 0, true]]}),
+            json!({"t": 1, "v": 1, "d": [[1, 0, 1.0], [2, 0, true], [99, 0, 5.0]]}),
             json!({"t": 2, "v": 1, "d": [[1, 0, 2.0, 2150891520u32]]}),
             json!({"t": 3, "v": 1}),
         ];
@@ -381,5 +382,6 @@ mod tests {
         assert_eq!(rows["a"].len(), 2);
         assert_eq!(rows["a"][1].len(), 4);
         assert_eq!(rows["b"][0][2], true);
+        assert_eq!(rows["unknown#99"][0][2], 5.0);
     }
 }

@@ -56,6 +56,10 @@ pub async fn execute(args: RunArgs) -> Result<()> {
 
     let mut opcua_opts = Options::new(env!("CARGO_PKG_VERSION"));
     opcua_opts.limits = limits;
+    // Scale sample queue depth to two full sweeps of `max_tags`.
+    opcua_opts.queue_capacity = (args.max_tags as usize)
+        .saturating_mul(2)
+        .max(gateway_opcua::DEFAULT_QUEUE_CAPACITY);
     opcua_opts.clock = Arc::clone(&clock);
     let (opcua, driver) = gateway_opcua::new(opcua_opts);
     let driver_thread = gateway_opcua::spawn_thread(driver, "opcua", 4 * 1024 * 1024)?;
@@ -106,9 +110,13 @@ pub async fn execute(args: RunArgs) -> Result<()> {
         .metrics_port
         .map(|port| metrics::spawn(port, Arc::clone(&metrics_snapshot)));
 
-    let mut publisher: Option<Publisher> = None;
+    let mut publisher = Publisher::new_idle(args.store_forward_bytes, publish_limits);
     let mut ticker = tokio::time::interval(Duration::from_millis(TICK_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Pin once before the loop so signals arriving mid-tick are never dropped.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
 
     log::info!(
         "gateway-host running: thing={} mqtt={}:{} caps=[{}, {}] store_forward={} B telemetry={}",
@@ -123,7 +131,7 @@ pub async fn execute(args: RunArgs) -> Result<()> {
 
     loop {
         tokio::select! {
-            _ = shutdown_signal() => {
+            _ = &mut shutdown => {
                 log::info!("shutdown signal received; stopping gateway-host");
                 break;
             }
@@ -131,6 +139,7 @@ pub async fn execute(args: RunArgs) -> Result<()> {
                 match ev {
                     Some(MqttEvent::Connected) => {
                         log::info!("connected to MQTT {}:{}", args.mqtt_host, args.mqtt_port);
+                        publisher.on_connected();
                         if let Err(e) = config_plane.start(&mut mqtt) {
                             log::error!("could not start config plane subscriptions: {e:#}");
                         }
@@ -164,9 +173,6 @@ pub async fn execute(args: RunArgs) -> Result<()> {
 
                 match config_plane.take_update() {
                     Some(ConfigUpdate::Applied(settings)) => {
-                        if let Some(mut old) = publisher.take() {
-                            old.flush(&mut mqtt, now);
-                        }
                         let telemetry = settings.telemetry.effective();
                         log::info!(
                             "telemetry -> {} (qos {}, <={} items, <={} B, <={} ms)",
@@ -176,29 +182,23 @@ pub async fn execute(args: RunArgs) -> Result<()> {
                             telemetry.batch_max_bytes,
                             telemetry.batch_max_age_ms
                         );
-                        publisher = Some(Publisher::with_options(
-                            &telemetry,
-                            args.store_forward_bytes,
-                            publish_limits,
-                        ));
+                        publisher.configure(&telemetry, now);
                     }
                     Some(ConfigUpdate::Disabled) => {
-                        if let Some(mut old) = publisher.take() {
-                            old.flush(&mut mqtt, now);
-                        }
-                        log::info!("telemetry publisher stopped (OPC UA disabled)");
+                        publisher.disable(now);
+                        log::info!("telemetry stream stopped (OPC UA disabled); draining backlog");
                     }
                     None => {}
                 }
 
                 let samples = opcua.drain(DRAIN_CHUNK);
-                if let (true, Some(p)) = (telemetry_enabled, publisher.as_mut()) {
-                    p.ingest(samples, now);
-                    p.tick(&mut mqtt, now);
+                if telemetry_enabled {
+                    publisher.ingest(samples, now);
+                    publisher.tick(&mut mqtt, now);
                 }
 
                 let (q_dropped, q_coalesced) = opcua.queue_counters();
-                let dropped = q_dropped + publisher.as_ref().map_or(0, Publisher::dropped_batches);
+                let dropped = q_dropped + publisher.dropped_batches();
                 let uptime_s = started.elapsed().as_secs();
                 opcua.update_reported(|r| {
                     r.dropped = dropped;
@@ -216,11 +216,11 @@ pub async fn execute(args: RunArgs) -> Result<()> {
                     snap.rss_bytes = metrics::rss_bytes();
                     snap.reported = opcua.reported();
                     snap.store_forward = StoreForwardMetrics {
-                        pending_batches: publisher.as_ref().map_or(0, Publisher::pending_batches),
-                        pending_bytes: publisher.as_ref().map_or(0, Publisher::pending_bytes),
+                        pending_batches: publisher.pending_batches(),
+                        pending_bytes: publisher.pending_bytes(),
                         cap_bytes: args.store_forward_bytes,
-                        dropped_batches: publisher.as_ref().map_or(0, Publisher::dropped_batches),
-                        published_batches: publisher.as_ref().map_or(0, Publisher::published_batches),
+                        dropped_batches: publisher.dropped_batches(),
+                        published_batches: publisher.published_batches(),
                     };
                     snap.limiter = LimiterMetrics {
                         publishes_per_min: publish_limits.publishes_per_minute,
@@ -233,13 +233,13 @@ pub async fn execute(args: RunArgs) -> Result<()> {
         }
     }
 
-    if let Some(mut p) = publisher.take() {
-        p.flush(&mut mqtt, (clock)());
-    }
-    mqtt_task.abort();
+    publisher.flush(&mut mqtt, (clock)());
+    mqtt.disconnect_and_drain(mqtt_task, Duration::from_secs(3))
+        .await;
     if let Some(task) = metrics_task {
         task.abort();
     }
+    drop(config_plane);
     drop(opcua);
     tokio::task::spawn_blocking(move || driver_thread.join())
         .await?

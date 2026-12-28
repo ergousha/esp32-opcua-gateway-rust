@@ -651,7 +651,7 @@ async fn browse_discovers_all_present_catalogue_tags() {
     let server = TestServer::start(opcua_test_server::Options::loopback())
         .await
         .unwrap();
-    let tags = gateway_opcua::browse::browse_endpoint(&gateway_opcua::browse::BrowseOptions {
+    let report = gateway_opcua::browse::browse_endpoint(&gateway_opcua::browse::BrowseOptions {
         endpoint: server.endpoint(),
         root_node_id: None,
         max_depth: 8,
@@ -661,6 +661,9 @@ async fn browse_discovers_all_present_catalogue_tags() {
     })
     .await
     .unwrap();
+    assert!(!report.truncated);
+    assert_eq!(report.failed_nodes, 0);
+    let tags = report.tags;
 
     let expected: HashSet<&str> = catalogue::present()
         .into_iter()
@@ -689,11 +692,24 @@ async fn browse_discovers_all_present_catalogue_tags() {
 
     let csv = gateway_opcua::browse::format_csv(&tags);
     assert!(csv.starts_with(
-        "tag_uuid,address,scan_rate_ms,deadband,id_type,data_type,label,unit,description\n"
+        "tag_uuid,namespace_index,address,scan_rate_ms,deadband,id_type,data_type,label,unit,description\n"
     ));
     let json = gateway_opcua::browse::format_json(&tags).unwrap();
     let parsed: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.as_array().unwrap().len(), catalogue::present().len());
+
+    // Low max_nodes reports truncation explicitly.
+    let truncated = gateway_opcua::browse::browse_endpoint(&gateway_opcua::browse::BrowseOptions {
+        endpoint: server.endpoint(),
+        root_node_id: None,
+        max_depth: 8,
+        max_nodes: 4,
+        default_scan_rate_ms: 1_000,
+        keepalive_ms: 5_000,
+    })
+    .await
+    .unwrap();
+    assert!(truncated.truncated);
 
     server.stop().await;
 }

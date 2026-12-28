@@ -19,6 +19,9 @@ pub const REPORT_INTERVAL_MS: i64 = 6 * 3600 * 1000;
 /// reconnect loops (30 minutes).
 pub const ERROR_REPORT_INTERVAL_MS: i64 = 30 * 60 * 1000;
 
+/// Minimum delay before retrying a failed shadow report publish.
+const REPORT_ERROR_BACKOFF_MS: i64 = 5_000;
+
 /// Transition emitted to the main loop after a desired shadow change.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigUpdate {
@@ -47,6 +50,8 @@ pub struct ConfigPlane {
     pending_update: Option<ConfigUpdate>,
     last_report_ms: Option<i64>,
     last_reported_state: Option<ReportedSignature>,
+    last_report_error_ms: Option<i64>,
+    report_failing: bool,
 }
 
 impl ConfigPlane {
@@ -68,6 +73,8 @@ impl ConfigPlane {
             pending_update: None,
             last_report_ms: None,
             last_reported_state: None,
+            last_report_error_ms: None,
+            report_failing: false,
         }
     }
 
@@ -81,6 +88,8 @@ impl ConfigPlane {
     /// Safe to call again after a reconnect: MQTT subscriptions do not survive
     /// a dropped session.
     pub fn start(&mut self, client: &mut impl MqttTransport) -> Result<()> {
+        self.last_report_error_ms = None;
+        self.report_failing = false;
         for topic in self.topics.subscriptions() {
             client.subscribe(topic, QOS1)?;
         }
@@ -195,13 +204,16 @@ impl ConfigPlane {
             if self.opcua.disable().is_err() {
                 log::error!("OPC UA task is gone; disable not applied");
             }
+            // Let the driver clear counts and errors atomically when it enters
+            // `Idle`; only clear a stale error here if it is already idle.
             self.opcua.update_reported(|r| {
-                r.state = DriverState::Idle;
-                r.applied = 0;
-                r.failed = 0;
-                r.failed_sample.clear();
-                r.srv_publish_ms = 0;
-                r.last_error = None;
+                if r.state == DriverState::Idle {
+                    r.applied = 0;
+                    r.failed = 0;
+                    r.failed_sample.clear();
+                    r.srv_publish_ms = 0;
+                    r.last_error = None;
+                }
             });
             return;
         }
@@ -350,13 +362,28 @@ impl ConfigPlane {
         if !should_publish {
             return;
         }
+        if let Some(last_err) = self.last_report_error_ms {
+            if now_ms.saturating_sub(last_err) < REPORT_ERROR_BACKOFF_MS {
+                return;
+            }
+        }
 
         match client.publish(&self.topics.update, QOS1, false, &payload) {
             Ok(()) => {
                 self.last_report_ms = Some(now_ms);
                 self.last_reported_state = Some(state);
+                self.last_report_error_ms = None;
+                self.report_failing = false;
             }
-            Err(e) => log::warn!("could not report shadow state: {e:#}"),
+            Err(e) => {
+                if self.report_failing {
+                    log::debug!("shadow report still failing: {e:#}");
+                } else {
+                    log::warn!("could not report shadow state: {e:#}");
+                    self.report_failing = true;
+                }
+                self.last_report_error_ms = Some(now_ms);
+            }
         }
     }
 }
@@ -672,5 +699,40 @@ mod tests {
         });
         plane.report(&mut mqtt, 60 * 60_000 + 5_000);
         assert_eq!(mqtt.published.len(), before + 1);
+    }
+
+    #[test]
+    fn failed_report_backs_off_instead_of_spamming_every_tick() {
+        struct FailingMqtt {
+            attempts: usize,
+        }
+        impl MqttTransport for FailingMqtt {
+            fn publish(
+                &mut self,
+                _topic: &str,
+                _qos: QoS,
+                _retain: bool,
+                _payload: &[u8],
+            ) -> Result<()> {
+                self.attempts += 1;
+                Err(anyhow::anyhow!("broker unreachable"))
+            }
+            fn subscribe(&mut self, _topic: &str, _qos: QoS) -> Result<()> {
+                Ok(())
+            }
+            fn unsubscribe(&mut self, _topic: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let (mut plane, _client, _) = setup();
+        let mut mqtt = FailingMqtt { attempts: 0 };
+        for i in 0..100i64 {
+            plane.report(&mut mqtt, i * 50);
+        }
+        // 100 ticks over ~5 s should only attempt once.
+        assert_eq!(mqtt.attempts, 1);
+        plane.report(&mut mqtt, 5_000);
+        assert_eq!(mqtt.attempts, 2);
     }
 }

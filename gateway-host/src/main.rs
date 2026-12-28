@@ -54,11 +54,21 @@ pub struct RunArgs {
     pub state_dir: PathBuf,
 
     /// Maximum tag count accepted in a bundle (advertised in `reported.caps`).
-    #[arg(long, env = "GATEWAY_MAX_TAGS", default_value_t = 250)]
+    #[arg(
+        long,
+        env = "GATEWAY_MAX_TAGS",
+        default_value_t = 250,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
     pub max_tags: u32,
 
     /// Maximum bundle size in bytes (advertised in `reported.caps`).
-    #[arg(long, env = "GATEWAY_MAX_BUNDLE_BYTES", default_value_t = 10_240)]
+    #[arg(
+        long,
+        env = "GATEWAY_MAX_BUNDLE_BYTES",
+        default_value_t = 10_240,
+        value_parser = clap::value_parser!(u32).range(64..)
+    )]
     pub max_bundle_bytes: u32,
 
     /// Store-and-forward ring-buffer cap in bytes (default 512 KiB).
@@ -75,7 +85,12 @@ pub struct RunArgs {
     pub telemetry_enabled: bool,
 
     /// Rolling-minute publish limit simulating `platform.toml` `[limits]`.
-    #[arg(long, env = "GATEWAY_LIMITER_PER_MIN", default_value_t = 10)]
+    #[arg(
+        long,
+        env = "GATEWAY_LIMITER_PER_MIN",
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
     pub limiter_per_min: u32,
 
     /// Maximum single MQTT publish payload size in bytes.
@@ -144,7 +159,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run_browse(args: BrowseArgs) -> Result<()> {
-    let tags = browse::browse_endpoint(&BrowseOptions {
+    let report = browse::browse_endpoint(&BrowseOptions {
         endpoint: args.endpoint,
         root_node_id: args.root,
         max_depth: args.max_depth,
@@ -154,15 +169,26 @@ async fn run_browse(args: BrowseArgs) -> Result<()> {
     })
     .await?;
 
+    if report.truncated || report.failed_nodes > 0 {
+        eprintln!(
+            "warning: browse incomplete (visited={}, truncated={}, failed_nodes={})",
+            report.visited_nodes, report.truncated, report.failed_nodes
+        );
+    }
+
     let rendered = match args.format {
-        OutputFormat::Csv => browse::format_csv(&tags),
-        OutputFormat::Json => browse::format_json(&tags)?,
+        OutputFormat::Csv => browse::format_csv(&report.tags),
+        OutputFormat::Json => browse::format_json(&report.tags)?,
     };
 
     if let Some(path) = args.out {
         std::fs::write(&path, rendered)
             .with_context(|| format!("writing browse output to {}", path.display()))?;
-        log::info!("wrote {} discovered tags to {}", tags.len(), path.display());
+        log::info!(
+            "wrote {} discovered tags to {}",
+            report.tags.len(),
+            path.display()
+        );
     } else {
         print!("{rendered}");
     }

@@ -34,6 +34,10 @@ const BROWSE_RESULT_MASK_ALL: u32 = 0x3f;
 /// How many nodes to read attributes for per `Read` request.
 const READ_CHUNK_SIZE: usize = 50;
 
+/// Maximum references requested per `Browse` / `BrowseNext` call so large
+/// folders paginate cleanly inside the session's 16 KiB message cap.
+const MAX_REFERENCES_PER_NODE: u32 = 50;
+
 /// Options controlling [`browse_endpoint`].
 #[derive(Debug, Clone)]
 pub struct BrowseOptions {
@@ -84,8 +88,22 @@ struct FoundVariable {
     fallback_label: String,
 }
 
+/// Outcome of [`browse_endpoint`], including truncation and per-node failure
+/// counts so callers never mistake a partial discovery for a complete one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BrowseReport {
+    /// Discovered variable tags.
+    pub tags: Vec<DiscoveredTag>,
+    /// True when `max_nodes` cut traversal short or dropped continuation points.
+    pub truncated: bool,
+    /// Total nodes visited during traversal.
+    pub visited_nodes: usize,
+    /// Number of nodes whose `Browse` call returned a non-Good status.
+    pub failed_nodes: usize,
+}
+
 /// Connects to `opts.endpoint` and discovers `Variable` nodes.
-pub async fn browse_endpoint(opts: &BrowseOptions) -> Result<Vec<DiscoveredTag>> {
+pub async fn browse_endpoint(opts: &BrowseOptions) -> Result<BrowseReport> {
     let instance = InstanceSettings {
         endpoint: opts.endpoint.clone(),
         keepalive_ms: opts.keepalive_ms,
@@ -114,12 +132,14 @@ async fn browse_connected(
     root: NodeId,
     skip_server_object: bool,
     opts: &BrowseOptions,
-) -> Result<Vec<DiscoveredTag>> {
+) -> Result<BrowseReport> {
     let session = connection.session();
     let mut visited: HashSet<NodeId> = HashSet::new();
     let mut queue: VecDeque<(NodeId, usize)> = VecDeque::new();
     let mut variables: Vec<FoundVariable> = Vec::new();
     let mut seen_vars: HashSet<NodeId> = HashSet::new();
+    let mut truncated = false;
+    let mut failed_nodes = 0usize;
 
     visited.insert(root.clone());
     queue.push_back((root, 0));
@@ -129,13 +149,15 @@ async fn browse_connected(
     let server_obj = NodeId::new(0u16, SERVER_OBJECT_ID);
 
     while let Some((node_id, depth)) = queue.pop_front() {
-        if depth >= opts.max_depth || visited.len() >= opts.max_nodes {
-            if visited.len() >= opts.max_nodes {
-                break;
-            }
+        if visited.len() >= opts.max_nodes {
+            truncated = true;
+            break;
+        }
+        if depth >= opts.max_depth {
             continue;
         }
 
+        let current_node = node_id.clone();
         let desc = BrowseDescription {
             node_id,
             browse_direction: BrowseDirection::Forward,
@@ -146,12 +168,14 @@ async fn browse_connected(
         };
 
         let results = session
-            .browse(&[desc], 0, None)
+            .browse(&[desc], MAX_REFERENCES_PER_NODE, None)
             .await
             .map_err(|e| anyhow!("browse failed: {e}"))?;
 
         for mut br in results {
             if !br.status_code.is_good() {
+                failed_nodes += 1;
+                log::warn!("browse failed for {current_node}: {}", br.status_code);
                 continue;
             }
             loop {
@@ -165,6 +189,7 @@ async fn browse_connected(
                             continue;
                         }
                         if visited.len() >= opts.max_nodes {
+                            truncated = true;
                             break;
                         }
                         if !visited.insert(child_id.clone()) {
@@ -176,25 +201,33 @@ async fn browse_connected(
                                     queue.push_back((child_id, depth + 1));
                                 }
                             }
-                            NodeClass::Variable if seen_vars.insert(child_id.clone()) => {
-                                let fallback_label = if !r.display_name.text.is_empty() {
-                                    r.display_name.text.as_ref().to_string()
-                                } else {
-                                    r.browse_name.name.as_ref().to_string()
-                                };
-                                variables.push(FoundVariable {
-                                    node_id: child_id,
-                                    fallback_label,
-                                });
+                            NodeClass::Variable => {
+                                if seen_vars.insert(child_id.clone()) {
+                                    let fallback_label = if !r.display_name.text.is_empty() {
+                                        r.display_name.text.as_ref().to_string()
+                                    } else {
+                                        r.browse_name.name.as_ref().to_string()
+                                    };
+                                    variables.push(FoundVariable {
+                                        node_id: child_id.clone(),
+                                        fallback_label,
+                                    });
+                                }
+                                // Structured variables may expose child variables via HasComponent.
+                                if depth + 1 < opts.max_depth {
+                                    queue.push_back((child_id, depth + 1));
+                                }
                             }
                             _ => {}
                         }
                     }
                 }
-                if br.continuation_point.is_empty() || visited.len() >= opts.max_nodes {
-                    if !br.continuation_point.is_empty() {
-                        let _ = session.browse_next(true, &[br.continuation_point]).await;
-                    }
+                if br.continuation_point.is_null_or_empty() {
+                    break;
+                }
+                if visited.len() >= opts.max_nodes {
+                    truncated = true;
+                    let _ = session.browse_next(true, &[br.continuation_point]).await;
                     break;
                 }
                 let next = session
@@ -203,7 +236,12 @@ async fn browse_connected(
                     .map_err(|e| anyhow!("browse_next failed: {e}"))?;
                 match next.into_iter().next() {
                     Some(n) if n.status_code.is_good() => br = n,
-                    _ => break,
+                    Some(n) => {
+                        failed_nodes += 1;
+                        log::warn!("browse_next failed for {current_node}: {}", n.status_code);
+                        break;
+                    }
+                    None => break,
                 }
             }
         }
@@ -284,7 +322,19 @@ async fn browse_connected(
             .cmp(&b.namespace_index)
             .then_with(|| a.address.cmp(&b.address))
     });
-    Ok(tags)
+    if truncated || failed_nodes > 0 {
+        log::warn!(
+            "browse incomplete: {} tags found, visited={}, truncated={truncated}, failed_nodes={failed_nodes}",
+            tags.len(),
+            visited.len()
+        );
+    }
+    Ok(BrowseReport {
+        tags,
+        truncated,
+        visited_nodes: visited.len(),
+        failed_nodes,
+    })
 }
 
 async fn read_engineering_props(
@@ -432,7 +482,7 @@ fn id_type_str(id_type: IdType) -> &'static str {
 /// Renders discovered tags as import-ready RFC 4180 CSV.
 pub fn format_csv(tags: &[DiscoveredTag]) -> String {
     let mut out = String::from(
-        "tag_uuid,address,scan_rate_ms,deadband,id_type,data_type,label,unit,description\n",
+        "tag_uuid,namespace_index,address,scan_rate_ms,deadband,id_type,data_type,label,unit,description\n",
     );
     for tag in tags {
         let deadband = if tag.is_numeric {
@@ -442,6 +492,7 @@ pub fn format_csv(tags: &[DiscoveredTag]) -> String {
         };
         let row = [
             csv_escape(&tag.tag_uuid),
+            tag.namespace_index.to_string(),
             csv_escape(&tag.address),
             tag.scan_rate_ms.to_string(),
             deadband,

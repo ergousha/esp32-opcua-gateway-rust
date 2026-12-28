@@ -98,12 +98,17 @@ impl PublishLimiter {
                 max: self.limits.max_message_bytes,
             });
         }
+        if self.limits.publishes_per_minute == 0 {
+            return Err(Refusal::RateLimited {
+                retry_in_ms: WINDOW_MS,
+            });
+        }
         self.prune(now_ms);
         if self.sent.len() >= self.limits.publishes_per_minute as usize {
-            let oldest = *self.sent.front().expect("non-empty when full");
-            return Err(Refusal::RateLimited {
-                retry_in_ms: (WINDOW_MS - now_ms.saturating_sub(oldest)).max(0),
+            let retry_in_ms = self.sent.front().map_or(WINDOW_MS, |&oldest| {
+                (WINDOW_MS - now_ms.saturating_sub(oldest)).max(0)
             });
+            return Err(Refusal::RateLimited { retry_in_ms });
         }
         Ok(())
     }
@@ -130,5 +135,26 @@ impl PublishLimiter {
     /// Cumulative refusals observed by this limiter.
     pub fn refused_total(&self) -> u64 {
         self.refused_total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_publishes_per_minute_refuses_without_panicking() {
+        let mut limiter = PublishLimiter::new(PublishLimits {
+            publishes_per_minute: 0,
+            max_message_bytes: 5_120,
+        });
+        assert_eq!(
+            limiter.admit(16, 1_000),
+            Err(Refusal::RateLimited {
+                retry_in_ms: WINDOW_MS
+            })
+        );
+        assert_eq!(limiter.available(1_000), 0);
+        assert_eq!(limiter.refused_total(), 1);
     }
 }
