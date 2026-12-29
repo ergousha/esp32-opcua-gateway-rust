@@ -133,3 +133,38 @@ func TestFirehoseResponseSizeLimitReingestsOverflow(t *testing.T) {
 		t.Fatalf("response exceeded maxResponseBytes: %d > %d", len(rawResp), proc.maxResponseBytes)
 	}
 }
+
+func TestFirehoseSingleRecordLargerThanBudgetFailsWithoutReingestLoop(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte(`{"t":1753660800000,"v":1,"d":[[1,0,1.5],[1,10,2.5],[1,20,3.5]]}`))
+	_ = zw.Close()
+
+	env, _ := json.Marshal(firehoseEnvelope{
+		GZ:    base64.StdEncoding.EncodeToString(gz.Bytes()),
+		Thing: "gw-1",
+		TS:    1753660800500,
+	})
+
+	fh := &stubFirehose{}
+	proc := newProcessor(stubLookup{1: "01950000-0000-7000-8000-000000000001"}, "default")
+	proc.reingester = fh
+	// Budget smaller than this single transformed record -> must NEVER re-ingest!
+	proc.maxResponseBytes = 400
+
+	resp, err := proc.handle(context.Background(), events.KinesisFirehoseEvent{
+		DeliveryStreamArn: "arn:aws:firehose:eu-central-1:123456789012:deliverystream/gateway-telemetry",
+		Records: []events.KinesisFirehoseEventRecord{
+			{RecordID: "huge-1", Data: env},
+		},
+	})
+	if err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	if resp.Records[0].Result != events.KinesisFirehoseTransformedStateProcessingFailed {
+		t.Fatalf("expected ProcessingFailed for single oversized record, got %s", resp.Records[0].Result)
+	}
+	if len(fh.reingested) != 0 {
+		t.Fatalf("single oversized record must not be re-ingested (endless loop), got %d re-ingests", len(fh.reingested))
+	}
+}

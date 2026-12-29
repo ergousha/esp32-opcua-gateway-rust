@@ -335,3 +335,65 @@ func TestCompileExplicitNullNSURIWhenCleared(t *testing.T) {
 		t.Fatalf("expected explicit ns_uri:null in desired shadow, got %s", string(raw))
 	}
 }
+
+func TestImportBrowseSuggestionsPreserveExistingOperatorSettings(t *testing.T) {
+	base := DefaultConfig("default", "local-gw", true)
+	base.Instance.NS = 2
+	db := 0.5
+	u1 := "01950000-0000-7000-8000-000000000001"
+	base.Tags = []TagConfig{{
+		TagUUID:     u1,
+		Alias:       1,
+		Address:     "Motor.Temp",
+		ScanRateMs:  5000,
+		Deadband:    &db,
+		DataType:    "Double",
+		Label:       "Oven Temperature",
+		Unit:        "C",
+		Description: "Operator note",
+		Enabled:     false,
+	}}
+	base.NextAlias = 2
+
+	// 1. `gateway-host browse` JSON output (auto-detected via `is_numeric` + empty `tag_uuid`).
+	browseJSON := `[
+		{"tag_uuid":"","address":"Motor.Temp","namespace_index":2,"scan_rate_ms":1000,"deadband":null,"id_type":"s","data_type":"Float","is_numeric":true,"label":"PLC_Node_1","unit":"degC","description":"PLC desc"},
+		{"tag_uuid":"","address":"Motor.Speed","namespace_index":2,"scan_rate_ms":1000,"deadband":null,"id_type":"s","data_type":"Double","is_numeric":true,"label":"Motor Speed","unit":"rpm","description":"New tag"}
+	]`
+	rows, errs, err := ParseImportPayload([]byte(browseJSON), "json")
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("parse browse json: %v %v", err, errs)
+	}
+	res := ApplyImportWithOptions(base, rows, errs, ImportMerge, false, DefaultLimits(), ImportOptions{})
+	if len(res.Errors) > 0 {
+		t.Fatalf("browse merge errors: %+v", res.Errors)
+	}
+	existing := res.Config.Tags[0]
+	if existing.ScanRateMs != 5000 || existing.Label != "Oven Temperature" || existing.Deadband == nil || *existing.Deadband != 0.5 || existing.Enabled {
+		t.Fatalf("browse JSON overwrote operator settings on existing tag: %+v", existing)
+	}
+	// Structural OPC UA data_type refreshed while operator metadata stayed intact.
+	if existing.DataType != "Float" {
+		t.Fatalf("expected structural data_type updated to Float, got %s", existing.DataType)
+	}
+	// Brand-new tag receives browse defaults.
+	added := res.Config.Tags[1]
+	if added.Address != "Motor.Speed" || added.ScanRateMs != 1000 || added.Label != "Motor Speed" || added.Alias != 2 {
+		t.Fatalf("new browsed tag missing suggested defaults: %+v", added)
+	}
+
+	// 2. `gateway-host browse` CSV output (empty deadband, default 1000 ms scan rate) auto-detected without explicit flag.
+	browseCSV := "tag_uuid,namespace_index,address,scan_rate_ms,deadband,id_type,data_type,label,unit,description\n,2,Motor.Temp,1000,,s,Double,PLC_Node_1,degC,PLC desc\n"
+	csvRows, csvErrs, err := ParseImportPayload([]byte(browseCSV), "csv")
+	if err != nil || len(csvErrs) > 0 {
+		t.Fatalf("parse browse csv: %v %v", err, csvErrs)
+	}
+	csvRes := ApplyImportWithOptions(base, csvRows, csvErrs, ImportMerge, false, DefaultLimits(), ImportOptions{})
+	if len(csvRes.Errors) > 0 {
+		t.Fatalf("browse CSV merge errors: %+v", csvRes.Errors)
+	}
+	gotCSV := csvRes.Config.Tags[0]
+	if gotCSV.ScanRateMs != 5000 || gotCSV.Label != "Oven Temperature" || gotCSV.Deadband == nil || *gotCSV.Deadband != 0.5 || gotCSV.Enabled {
+		t.Fatalf("browse CSV overwrote operator settings on existing tag: %+v", gotCSV)
+	}
+}

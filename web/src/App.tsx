@@ -39,6 +39,8 @@ export function App() {
   selectedThingRef.current = selectedThing;
   const draftEtagRef = useRef(draftEtag);
   draftEtagRef.current = draftEtag;
+  const idTokenRef = useRef<string | undefined>(user?.id_token);
+  idTokenRef.current = user?.id_token;
   const configReqSeqRef = useRef(0);
   const telemetryReqSeqRef = useRef(0);
 
@@ -77,14 +79,17 @@ export function App() {
     };
   }, []);
 
+  const isSignedIn = appCfg?.mode === "local" || Boolean(user?.id_token);
+
+  // Keep ApiClient stable across Cognito silent token renewals so renewing the
+  // ID token never triggers the gateway-switch state reset or clears drafts.
   const api = useMemo(() => {
-    if (!appCfg) return null;
+    if (!appCfg || !isSignedIn) return null;
     if (appCfg.mode === "aws") {
-      if (!user?.id_token) return null;
-      return new ApiClient(appCfg, user.id_token);
+      return new ApiClient(appCfg, () => idTokenRef.current);
     }
     return new ApiClient(appCfg);
-  }, [appCfg, user]);
+  }, [appCfg, isSignedIn]);
 
   const role = appCfg?.mode === "local" ? "owner" : user ? userRole(user) : "none";
   const readOnly = role !== "owner";

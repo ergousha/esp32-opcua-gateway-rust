@@ -290,3 +290,61 @@ func TestFailClosedAWSRBACAndRoleParsing(t *testing.T) {
 		t.Fatalf("empty role lists expected 403 fail-closed, got %d", resp.StatusCode)
 	}
 }
+
+func TestRestoreDeletedTagFromExportReclaimsOriginalAlias(t *testing.T) {
+	r, err := repo.NewLocalRepo(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("NewLocalRepo: %v", err)
+	}
+	fiot := newFakeIoT()
+	api := NewAPI(APIOptions{LocalMode: true, Repo: r, IoT: fiot})
+
+	// 1. Import tags A and B -> aliases 1 and 2.
+	req := httptest.NewRequest(http.MethodPost, "/api/things/local-gw/import?mode=replace",
+		strings.NewReader("address,scan_rate_ms,data_type\nTagA,1000,Double\nTagB,1000,Double\n"))
+	req.Header.Set("If-Match", `"rev-0"`)
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial import: %d %s", rec.Code, rec.Body.String())
+	}
+	etag1 := rec.Header().Get("ETag")
+
+	// 2. Export CSV containing TagA (alias 1) and TagB (alias 2) with their UUIDv7s.
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/things/local-gw/export?format=csv", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export: %d %s", rec.Code, rec.Body.String())
+	}
+	exportedCSV := rec.Body.String()
+
+	// 3. Remove TagB via replace import containing only TagA.
+	req = httptest.NewRequest(http.MethodPost, "/api/things/local-gw/import?mode=replace",
+		strings.NewReader("address,scan_rate_ms,data_type\nTagA,1000,Double\n"))
+	req.Header.Set("If-Match", etag1)
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete B import: %d %s", rec.Code, rec.Body.String())
+	}
+	etag2 := rec.Header().Get("ETag")
+
+	// 4. Re-import the earlier export -> must succeed 200 and restore TagB with its original alias 2!
+	req = httptest.NewRequest(http.MethodPost, "/api/things/local-gw/import?mode=replace",
+		strings.NewReader(exportedCSV))
+	req.Header.Set("If-Match", etag2)
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("restore deleted tag failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var restored struct {
+		Config compiler.GatewayConfig `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &restored); err != nil {
+		t.Fatalf("unmarshal restore response: %v", err)
+	}
+	if len(restored.Config.Tags) != 2 || restored.Config.Tags[1].Address != "TagB" || restored.Config.Tags[1].Alias != 2 {
+		t.Fatalf("expected TagB restored with original alias 2, got %+v", restored.Config.Tags)
+	}
+}

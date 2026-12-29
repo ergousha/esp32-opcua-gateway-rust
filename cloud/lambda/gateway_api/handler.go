@@ -483,6 +483,7 @@ func (a *API) handleImport(w http.ResponseWriter, r *http.Request) {
 		mode = compiler.ImportMerge
 	}
 	format := q.Get("format")
+	browseSuggestions := strings.EqualFold(q.Get("source"), "browse")
 
 	caller := callerFromContext(ctx)
 	if !dryRun {
@@ -528,10 +529,18 @@ func (a *API) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	knownAliases, err := a.repo.GetAliases(ctx, caller.TenantID, thing)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	shadow, _ := a.iot.GetShadow(ctx, thing)
 	limits := shadow.Reported.Limits()
 
-	result := compiler.ApplyImport(stored.Config, rows, parseErrs, mode, dryRun, limits)
+	result := compiler.ApplyImportWithOptions(stored.Config, rows, parseErrs, mode, dryRun, limits, compiler.ImportOptions{
+		KnownAliases:      knownAliases,
+		BrowseSuggestions: browseSuggestions,
+	})
 
 	if dryRun {
 		writeJSON(w, http.StatusOK, result)
@@ -552,6 +561,10 @@ func (a *API) handleImport(w http.ResponseWriter, r *http.Request) {
 	saved, err := a.repo.SaveCurrent(ctx, result.Config, expectedRev)
 	if errors.Is(err, repo.ErrRevisionConflict) {
 		a.writeConflict(ctx, w, caller.TenantID, thing, err)
+		return
+	}
+	if errors.Is(err, repo.ErrAliasConflict) {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {

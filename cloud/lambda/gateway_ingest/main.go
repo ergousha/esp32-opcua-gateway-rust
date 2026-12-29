@@ -114,6 +114,17 @@ func (p *processor) handle(ctx context.Context, ev events.KinesisFirehoseEvent) 
 			Data:     transformed,
 		}
 		recSize := estimatedRecordWireBytes(okRec)
+		if 32+128+recSize > maxBytes {
+			// Record cannot fit even in an otherwise empty Lambda response:
+			// fail permanently instead of re-ingesting (prevents endless loop).
+			slog.Error("single firehose record exceeds response size cap; marking ProcessingFailed without re-ingest",
+				"record_id", rec.RecordID, "record_bytes", recSize, "max_bytes", maxBytes)
+			out.Records = append(out.Records, events.KinesisFirehoseResponseRecord{
+				RecordID: rec.RecordID,
+				Result:   events.KinesisFirehoseTransformedStateProcessingFailed,
+			})
+			continue
+		}
 		if usedBytes+recSize > maxBytes {
 			// Defer overflow record for re-ingestion (or ProcessingFailed if no re-ingester).
 			overflowIdx = append(overflowIdx, len(out.Records))

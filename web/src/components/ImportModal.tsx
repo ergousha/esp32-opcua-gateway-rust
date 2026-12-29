@@ -25,12 +25,13 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
   const [importMode, setImportMode] = useState<"merge" | "replace">("merge");
   const [browseEndpoint, setBrowseEndpoint] = useState(defaultEndpoint || "opc.tcp://opcua-test-server:4855/ergousha/test");
   const [browseWarning, setBrowseWarning] = useState<BrowseWarning | null>(null);
+  const [browseSuggestions, setBrowseSuggestions] = useState(false);
   const [confirmIncompleteReplace, setConfirmIncompleteReplace] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportResult | null>(null);
 
-  const runDryRun = async (text = rawText, fmt = format, m = importMode) => {
+  const runDryRun = async (text = rawText, fmt = format, m = importMode, preserveExisting = browseSuggestions) => {
     if (!text.trim()) {
       setError("Paste CSV/JSON, upload a file, or browse a local PLC first.");
       return;
@@ -38,7 +39,7 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
     setBusy(true);
     setError(null);
     try {
-      const res = await api.importDryRun(thing, text, fmt, m);
+      const res = await api.importDryRun(thing, text, fmt, m, preserveExisting);
       setPreview(res);
     } catch (e) {
       setPreview(null);
@@ -52,12 +53,14 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
     if (!file) return;
     const text = await file.text();
     const fmt = file.name.toLowerCase().endsWith(".json") ? "json" : "csv";
+    const looksLikeBrowseCsv = fmt === "csv" && text.split(/\r?\n/, 1)[0]?.toLowerCase().includes("namespace_index");
     setRawText(text);
     setFormat(fmt);
     setBrowseWarning(null);
+    setBrowseSuggestions(Boolean(looksLikeBrowseCsv));
     setConfirmIncompleteReplace(false);
     setPreview(null);
-    await runDryRun(text, fmt, importMode);
+    await runDryRun(text, fmt, importMode, Boolean(looksLikeBrowseCsv));
   };
 
   const handleBrowse = async () => {
@@ -79,10 +82,11 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
       } else {
         setBrowseWarning(null);
       }
+      setBrowseSuggestions(true);
       const jsonText = JSON.stringify(res.tags, null, 2);
       setRawText(jsonText);
       setFormat("json");
-      const dry = await api.importDryRun(thing, jsonText, "json", nextMode);
+      const dry = await api.importDryRun(thing, jsonText, "json", nextMode, true);
       setPreview(dry);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -95,7 +99,7 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
     setBusy(true);
     setError(null);
     try {
-      const res = await api.importApply(thing, rawText, format, importMode, etag);
+      const res = await api.importApply(thing, rawText, format, importMode, etag, browseSuggestions);
       onApplied(res.etag, deployAfter);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -169,6 +173,17 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
           <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => runDryRun()}>
             Validate Preview
           </button>
+          <label className="inline-check">
+            <input
+              type="checkbox"
+              checked={browseSuggestions}
+              onChange={(e) => {
+                setBrowseSuggestions(e.target.checked);
+                setPreview(null);
+              }}
+            />
+            Keep existing tag settings (browse/discovery suggestions)
+          </label>
         </div>
 
         <textarea

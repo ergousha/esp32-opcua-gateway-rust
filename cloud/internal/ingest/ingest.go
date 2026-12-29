@@ -14,6 +14,11 @@ import (
 // MaxDecompressedBytes guards against gzip bombs inside telemetry batches.
 const MaxDecompressedBytes = 256 * 1024
 
+// MaxRowsPerBatch caps rows decoded from a single telemetry batch (firmware
+// batch_max_items is <= 2,000), preventing pathological 30k-row payloads from
+// expanding past Lambda's 6 MB Firehose transform response limit.
+const MaxRowsPerBatch = 4000
+
 // AliasLookup loads the (alias_u32 -> tag_uuid) map for a (tenant_id, thing).
 type AliasLookup interface {
 	GetAliases(ctx context.Context, tenantID, thing string) (map[uint32]string, error)
@@ -121,6 +126,9 @@ func (d *Decoder) DecodeGzipBatch(ctx context.Context, tenantID, thing string, g
 	}
 	if batch.V == 0 && len(batch.D) == 0 && batch.T == 0 {
 		return DecodeResult{}, errors.New("empty or invalid batch envelope")
+	}
+	if len(batch.D) > MaxRowsPerBatch {
+		return DecodeResult{}, fmt.Errorf("batch contains %d rows, exceeding %d row limit", len(batch.D), MaxRowsPerBatch)
 	}
 
 	aliases := d.cachedAliases(tenantID, thing)

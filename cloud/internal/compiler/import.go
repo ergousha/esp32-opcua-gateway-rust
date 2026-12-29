@@ -18,21 +18,33 @@ const (
 	ImportReplace ImportMode = "replace"
 )
 
+// ImportOptions controls optional ApplyImport behavior.
+type ImportOptions struct {
+	// KnownAliases is the append-only (alias -> tag_uuid) map from storage so
+	// restoring a previously deleted tag by its UUID reclaims its original alias.
+	KnownAliases map[uint32]string
+	// BrowseSuggestions treats browse-generated defaults (scan_rate_ms, empty
+	// deadband, label, unit, description) as suggestions for new tags only,
+	// preserving operator-configured values on matched existing tags.
+	BrowseSuggestions bool
+}
+
 // ImportRow represents one tag record from CSV or JSON import.
 type ImportRow struct {
-	TagUUID        string          `json:"tag_uuid"`
-	Alias          uint32          `json:"alias,omitempty"`
-	Address        string          `json:"address"`
-	NamespaceIndex *uint16         `json:"namespace_index,omitempty"`
-	ScanRateMs     uint32          `json:"scan_rate_ms"`
-	Deadband       *float64        `json:"deadband,omitempty"`
-	IDType         string          `json:"id_type,omitempty"`
-	DataType       string          `json:"data_type,omitempty"`
-	Label          string          `json:"label,omitempty"`
-	Unit           string          `json:"unit,omitempty"`
-	Description    string          `json:"description,omitempty"`
-	Enabled        *bool           `json:"enabled,omitempty"`
-	Present        map[string]bool `json:"-"`
+	TagUUID         string          `json:"tag_uuid"`
+	Alias           uint32          `json:"alias,omitempty"`
+	Address         string          `json:"address"`
+	NamespaceIndex  *uint16         `json:"namespace_index,omitempty"`
+	ScanRateMs      uint32          `json:"scan_rate_ms"`
+	Deadband        *float64        `json:"deadband,omitempty"`
+	IDType          string          `json:"id_type,omitempty"`
+	DataType        string          `json:"data_type,omitempty"`
+	Label           string          `json:"label,omitempty"`
+	Unit            string          `json:"unit,omitempty"`
+	Description     string          `json:"description,omitempty"`
+	Enabled         *bool           `json:"enabled,omitempty"`
+	SuggestionsOnly bool            `json:"suggestions_only,omitempty"`
+	Present         map[string]bool `json:"-"`
 }
 
 func (r ImportRow) hasField(name string) bool {
@@ -144,6 +156,12 @@ func parseImportJSON(data []byte) ([]ImportRow, []ImportRowError, error) {
 		row.Present = make(map[string]bool, len(rawMap))
 		for k := range rawMap {
 			row.Present[strings.ToLower(k)] = true
+		}
+		// Auto-detect `gateway-host browse` JSON output (which includes `is_numeric`
+		// and blank `tag_uuid`) so browse defaults never overwrite operator settings
+		// on matched existing tags.
+		if row.Present["is_numeric"] && strings.TrimSpace(row.TagUUID) == "" {
+			row.SuggestionsOnly = true
 		}
 		rows = append(rows, row)
 	}
@@ -264,29 +282,49 @@ func parseImportCSV(data []byte) ([]ImportRow, []ImportRowError, error) {
 		unit, _ := get(rec, "unit")
 		desc, _ := get(rec, "description")
 
+		// Auto-detect `gateway-host browse --format csv` files (carry
+		// `namespace_index` with blank `tag_uuid` and no `alias`/`enabled`) so
+		// browse defaults never clobber existing operator settings on merge.
+		isBrowseCSV := presentCols["namespace_index"] && !presentCols["alias"] && !presentCols["enabled"] && tagUUID == ""
+
 		rows = append(rows, ImportRow{
-			TagUUID:        tagUUID,
-			Address:        addr,
-			NamespaceIndex: nsIdx,
-			ScanRateMs:     scanRate,
-			Deadband:       db,
-			IDType:         idType,
-			DataType:       dataType,
-			Label:          label,
-			Unit:           unit,
-			Description:    desc,
-			Enabled:        enabled,
-			Present:        rowPresent,
+			TagUUID:         tagUUID,
+			Address:         addr,
+			NamespaceIndex:  nsIdx,
+			ScanRateMs:      scanRate,
+			Deadband:        db,
+			IDType:          idType,
+			DataType:        dataType,
+			Label:           label,
+			Unit:            unit,
+			Description:     desc,
+			Enabled:         enabled,
+			SuggestionsOnly: isBrowseCSV,
+			Present:         rowPresent,
 		})
 	}
 	return rows, rowErrs, nil
 }
 
-// ApplyImport merges or replaces rows into base while preserving existing
-// (UUIDv7, alias) identities using two-pass resolution (all explicit UUID
-// matches claimed before address fallback) and preserving omitted fields on
-// matched existing tags.
+// ApplyImport merges or replaces rows into base using default options.
 func ApplyImport(base GatewayConfig, rows []ImportRow, parseErrors []ImportRowError, mode ImportMode, dryRun bool, limits DeviceLimits) ImportResult {
+	return ApplyImportWithOptions(base, rows, parseErrors, mode, dryRun, limits, ImportOptions{})
+}
+
+// ApplyImportWithOptions merges or replaces rows into base while preserving
+// existing (UUIDv7, alias) identities using two-pass resolution, reclaiming
+// original permanent aliases from KnownAliases when restoring previously
+// deleted tags, and preserving omitted (or browse-suggested) fields on matched
+// existing tags.
+func ApplyImportWithOptions(
+	base GatewayConfig,
+	rows []ImportRow,
+	parseErrors []ImportRowError,
+	mode ImportMode,
+	dryRun bool,
+	limits DeviceLimits,
+	opts ImportOptions,
+) ImportResult {
 	limits = limits.Normalize()
 	if mode != ImportReplace {
 		mode = ImportMerge
@@ -299,6 +337,15 @@ func ApplyImport(base GatewayConfig, rows []ImportRow, parseErrors []ImportRowEr
 	}
 	if nextCfg.NextAlias == 0 {
 		nextCfg.NextAlias = 1
+	}
+	knownUUIDToAlias := make(map[string]uint32, len(opts.KnownAliases))
+	for alias, uuid := range opts.KnownAliases {
+		if alias >= nextCfg.NextAlias {
+			nextCfg.NextAlias = alias + 1
+		}
+		if uuid != "" {
+			knownUUIDToAlias[strings.ToLower(uuid)] = alias
+		}
 	}
 	for _, t := range base.Tags {
 		if t.Alias >= nextCfg.NextAlias {
@@ -407,6 +454,10 @@ func ApplyImport(base GatewayConfig, rows []ImportRow, parseErrors []ImportRowEr
 				alias = ex.Alias
 				matchedOldUUIDs[c.explicitUUID] = struct{}{}
 				res.PreservedByUUID++
+			} else if origAlias, known := knownUUIDToAlias[c.explicitUUID]; known {
+				// Restoring a previously deleted tag: reclaim its immutable wire alias.
+				alias = origAlias
+				res.PreservedByUUID++
 			} else {
 				alias = nextCfg.NextAlias
 				nextCfg.NextAlias++
@@ -449,28 +500,44 @@ func ApplyImport(base GatewayConfig, rows []ImportRow, parseErrors []ImportRowEr
 			}
 		}
 
-		if r.hasField("scan_rate_ms") {
+		// When merging PLC browse suggestions onto a matched existing tag, keep
+		// operator-configured settings (scan_rate_ms, deadband, enabled, and
+		// non-empty label/unit/description) and only refresh structural OPC UA
+		// metadata (id_type, data_type) or fill blank metadata.
+		browseMatched := existing != nil && (opts.BrowseSuggestions || r.SuggestionsOnly)
+
+		if r.hasField("scan_rate_ms") && !browseMatched {
 			out.ScanRateMs = r.ScanRateMs
 		}
 		if r.hasField("id_type") {
-			out.IDType = strings.TrimSpace(r.IDType)
+			if idt := strings.TrimSpace(r.IDType); !browseMatched || idt != "" {
+				out.IDType = idt
+			}
 		}
 		if r.hasField("data_type") {
-			out.DataType = strings.TrimSpace(r.DataType)
+			if dt := strings.TrimSpace(r.DataType); !browseMatched || dt != "" {
+				out.DataType = dt
+			}
 		}
 		if r.hasField("label") {
-			out.Label = strings.TrimSpace(r.Label)
+			if lbl := strings.TrimSpace(r.Label); !browseMatched || out.Label == "" {
+				out.Label = lbl
+			}
 		}
 		if r.hasField("unit") {
-			out.Unit = strings.TrimSpace(r.Unit)
+			if unit := strings.TrimSpace(r.Unit); !browseMatched || out.Unit == "" {
+				out.Unit = unit
+			}
 		}
 		if r.hasField("description") {
-			out.Description = strings.TrimSpace(r.Description)
+			if desc := strings.TrimSpace(r.Description); !browseMatched || out.Description == "" {
+				out.Description = desc
+			}
 		}
-		if r.hasField("enabled") && r.Enabled != nil {
+		if r.hasField("enabled") && r.Enabled != nil && !browseMatched {
 			out.Enabled = *r.Enabled
 		}
-		if r.hasField("deadband") {
+		if r.hasField("deadband") && !browseMatched {
 			db, err := CanonicalDeadband(r.Deadband)
 			if err != nil {
 				res.Errors = append(res.Errors, ImportRowError{Row: c.rowNum, Address: c.addr, Message: err.Error()})

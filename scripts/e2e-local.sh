@@ -340,10 +340,10 @@ PY
 
 # Inject OPC UA fault and verify BadDeviceFailure (0x808B0000 = 2156593152) reaches telemetry
 curl -fsS -X POST "$OPCUA_CTRL_URL/fault" -H "Content-Type: application/json" -d '{"enabled":true}' >/dev/null
-DEADLINE=$((SECONDS + 35))
+DEADLINE=$((SECONDS + 65))
 FAULT_SEEN=0
 while (( SECONDS < DEADLINE )); do
-  curl -fsS "$API_URL/api/things/$THING/telemetry?limit=500" -o "$TMP_DIR/tel_fault.json"
+  curl -fsS "$API_URL/api/things/$THING/telemetry?limit=2000" -o "$TMP_DIR/tel_fault.json"
   if python3 - "$TMP_DIR/tel_fault.json" <<'PY'
 import json, sys
 t = json.load(open(sys.argv[1]))

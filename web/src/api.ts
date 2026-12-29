@@ -29,34 +29,51 @@ export class ConflictError extends Error {
 
 export class ApiClient {
   private readonly cfg: AppConfig;
-  private readonly signer?: SignatureV4;
+  private readonly getIdToken?: () => string | undefined;
+  private cachedToken?: string;
+  private cachedSigner?: SignatureV4;
 
-  constructor(cfg: AppConfig, idToken?: string) {
+  constructor(cfg: AppConfig, getIdToken?: string | (() => string | undefined)) {
     this.cfg = cfg;
-    if (cfg.mode === "aws" && idToken) {
-      const provider = fromCognitoIdentityPool({
-        clientConfig: { region: cfg.region },
-        identityPoolId: cfg.identityPoolId,
-        logins: { [cfg.userPoolEndpoint]: idToken },
-      });
-      let cachedCreds: ReturnType<typeof provider> | undefined;
-      const cachedProvider = async () => {
-        if (cachedCreds) {
-          const c = await cachedCreds.catch(() => undefined);
-          if (c && (!c.expiration || c.expiration.getTime() - Date.now() > 5 * 60_000)) {
-            return c;
-          }
-        }
-        cachedCreds = provider();
-        return cachedCreds;
-      };
-      this.signer = new SignatureV4({
-        service: "lambda",
-        region: cfg.region,
-        credentials: cachedProvider,
-        sha256: Sha256,
-      });
+    if (typeof getIdToken === "function") {
+      this.getIdToken = getIdToken;
+    } else if (typeof getIdToken === "string") {
+      const staticToken = getIdToken;
+      this.getIdToken = () => staticToken;
     }
+  }
+
+  private getSigner(): SignatureV4 | undefined {
+    if (this.cfg.mode !== "aws") return undefined;
+    const token = this.getIdToken?.();
+    if (!token) return undefined;
+    if (this.cachedSigner && this.cachedToken === token) {
+      return this.cachedSigner;
+    }
+    const provider = fromCognitoIdentityPool({
+      clientConfig: { region: this.cfg.region },
+      identityPoolId: this.cfg.identityPoolId,
+      logins: { [this.cfg.userPoolEndpoint]: token },
+    });
+    let cachedCreds: ReturnType<typeof provider> | undefined;
+    const cachedProvider = async () => {
+      if (cachedCreds) {
+        const c = await cachedCreds.catch(() => undefined);
+        if (c && (!c.expiration || c.expiration.getTime() - Date.now() > 5 * 60_000)) {
+          return c;
+        }
+      }
+      cachedCreds = provider();
+      return cachedCreds;
+    };
+    this.cachedToken = token;
+    this.cachedSigner = new SignatureV4({
+      service: "lambda",
+      region: this.cfg.region,
+      credentials: cachedProvider,
+      sha256: Sha256,
+    });
+    return this.cachedSigner;
   }
 
   private async request(
@@ -70,13 +87,14 @@ export class ApiClient {
     }
 
     const fullUrl = `${this.cfg.apiUrl}${path}`;
-    if (this.cfg.mode === "aws" && this.signer) {
+    const signer = this.getSigner();
+    if (this.cfg.mode === "aws" && signer) {
       const parsed = new URL(fullUrl);
       const query: Record<string, string> = {};
       parsed.searchParams.forEach((v, k) => {
         query[k] = v;
       });
-      const signed = await this.signer.sign(
+      const signed = await signer.sign(
         new HttpRequest({
           method,
           protocol: parsed.protocol,
@@ -151,9 +169,16 @@ export class ApiClient {
     });
   }
 
-  async importDryRun(thing: string, data: string, format: "csv" | "json" | "", mode: "merge" | "replace"): Promise<ImportResult> {
+  async importDryRun(
+    thing: string,
+    data: string,
+    format: "csv" | "json" | "",
+    mode: "merge" | "replace",
+    browseSuggestions = false,
+  ): Promise<ImportResult> {
     const q = new URLSearchParams({ dry_run: "true", mode });
     if (format) q.set("format", format);
+    if (browseSuggestions) q.set("source", "browse");
     return this.json(`/api/things/${encodeURIComponent(thing)}/import?${q.toString()}`, {
       method: "POST",
       headers: { "content-type": format === "json" ? "application/json" : "text/plain" },
@@ -167,9 +192,11 @@ export class ApiClient {
     format: "csv" | "json" | "",
     mode: "merge" | "replace",
     etag: string,
+    browseSuggestions = false,
   ): Promise<{ revision: number; etag: string; import: ImportResult; config: GatewayConfig }> {
     const q = new URLSearchParams({ dry_run: "false", mode });
     if (format) q.set("format", format);
+    if (browseSuggestions) q.set("source", "browse");
     return this.json(`/api/things/${encodeURIComponent(thing)}/import?${q.toString()}`, {
       method: "POST",
       headers: {

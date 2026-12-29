@@ -114,3 +114,19 @@ func TestDecodeGzipBatchPropagatesAliasLookupError(t *testing.T) {
 		t.Fatal("expected DecodeGzipBatch to propagate alias lookup error")
 	}
 }
+
+func TestDecodeGzipBatchRejectsExcessiveRowCount(t *testing.T) {
+	dec := NewDecoder(nil)
+	var buf bytes.Buffer
+	buf.WriteString(`{"t":1753660800000,"v":1,"d":[`)
+	for i := range MaxRowsPerBatch + 1 {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.WriteString(`[1,0,1]`)
+	}
+	buf.WriteString(`]}`)
+	if _, err := dec.DecodeGzipBatch(context.Background(), "default", "gw-1", gzipBytes(t, buf.Bytes()), 1753660800100); err == nil {
+		t.Fatalf("expected error for > %d rows", MaxRowsPerBatch)
+	}
+}
