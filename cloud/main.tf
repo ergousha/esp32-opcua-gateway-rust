@@ -688,13 +688,99 @@ resource "aws_cloudfront_function" "web_headers" {
   EOT
 }
 
+# Dedicated WAFv2 Web ACL (us-east-1, CLOUDFRONT scope) bundled into the
+# CloudFront Free flat-rate plan ($0/month, up to 5 rules covered).
+resource "aws_wafv2_web_acl" "web" {
+  name        = "gateway-web"
+  region      = "us-east-1"
+  scope       = "CLOUDFRONT"
+  description = "WAFv2 Web ACL covered by the gateway-web CloudFront Free flat-rate plan."
+
+  default_action {
+    allow {}
+  }
+
+  rule {
+    name     = "AWS-AWSManagedRulesAmazonIpReputationList"
+    priority = 0
+
+    override_action {
+      count {}
+    }
+
+    statement {
+      managed_rule_group_statement {
+        name        = "AWSManagedRulesAmazonIpReputationList"
+        vendor_name = "AWS"
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "gateway-web-ip-reputation"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "AWS-AWSManagedRulesCommonRuleSet"
+    priority = 1
+
+    override_action {
+      count {}
+    }
+
+    statement {
+      managed_rule_group_statement {
+        name        = "AWSManagedRulesCommonRuleSet"
+        vendor_name = "AWS"
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "gateway-web-common-rules"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "AWS-AWSManagedRulesKnownBadInputsRuleSet"
+    priority = 2
+
+    override_action {
+      count {}
+    }
+
+    statement {
+      managed_rule_group_statement {
+        name        = "AWSManagedRulesKnownBadInputsRuleSet"
+        vendor_name = "AWS"
+      }
+    }
+
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "gateway-web-known-bad-inputs"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  visibility_config {
+    cloudwatch_metrics_enabled = true
+    metric_name                = "gateway-web"
+    sampled_requests_enabled   = true
+  }
+}
+
 resource "aws_cloudfront_distribution" "web" {
   enabled             = true
   comment             = "gateway config manager web SPA"
   is_ipv6_enabled     = true
   http_version        = "http2"
-  price_class         = "PriceClass_100"
+  price_class         = "PriceClass_All"
   default_root_object = "index.html"
+  web_acl_id          = aws_wafv2_web_acl.web.arn
 
   origin {
     origin_id                = "gateway-web"
@@ -732,11 +818,6 @@ resource "aws_cloudfront_distribution" "web" {
 
   viewer_certificate {
     cloudfront_default_certificate = true
-  }
-
-  lifecycle {
-    # The Free flat-rate plan attaches its own WAF web ACL and manages price class.
-    ignore_changes = [web_acl_id, price_class]
   }
 }
 
@@ -788,7 +869,7 @@ resource "aws_s3_bucket_policy" "web" {
 resource "aws_pricingplanmanager_subscription" "web" {
   plan_family   = "CloudFront"
   plan_tier     = "FREE"
-  resource_arns = compact([aws_cloudfront_distribution.web.arn, aws_cloudfront_distribution.web.web_acl_id])
+  resource_arns = [aws_cloudfront_distribution.web.arn, aws_wafv2_web_acl.web.arn]
 
   lifecycle {
     prevent_destroy = true
