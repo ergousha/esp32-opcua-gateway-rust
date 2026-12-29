@@ -52,6 +52,10 @@ use crate::Clock;
 /// NodeId of `Server_NamespaceArray`, used to resolve `ns_uri`.
 const SERVER_NAMESPACE_ARRAY: u32 = 2255;
 
+/// NodeId of `Server_ServerStatus_CurrentTime`, used to measure the clock
+/// offset between the OPC UA server and the gateway on connect.
+const SERVER_CURRENT_TIME: u32 = 2258;
+
 /// Callback invoked for every incoming data change.
 pub type SampleSink = Arc<dyn Fn(RawSample) + Send + Sync>;
 
@@ -308,6 +312,43 @@ impl Connection {
         let reason = describe_end(ended);
         self.ended = Some(reason.clone());
         reason
+    }
+
+    /// Reads the server's current wall-clock time (`Server_ServerStatus_CurrentTime`).
+    pub async fn server_time_ms(&self) -> Result<i64> {
+        let node = NodeId::new(0u16, SERVER_CURRENT_TIME);
+        let results = self
+            .session
+            .read(&[ReadValueId::from(node)], TimestampsToReturn::Neither, 0.0)
+            .await
+            .map_err(|e| anyhow!("reading Server_ServerStatus_CurrentTime: {e}"))?;
+
+        let Some(dv) = results.into_iter().next() else {
+            return Err(anyhow!(
+                "Server_ServerStatus_CurrentTime read returned no results"
+            ));
+        };
+        if let Some(status) = dv.status {
+            if !status.is_good() {
+                return Err(anyhow!(
+                    "Server_ServerStatus_CurrentTime returned bad status: {status}"
+                ));
+            }
+        }
+        match dv.value {
+            Some(Variant::DateTime(dt)) => {
+                let ms = dt.as_chrono().timestamp_millis();
+                if ms <= 0 {
+                    return Err(anyhow!(
+                        "Server_ServerStatus_CurrentTime returned unset timestamp: {ms}"
+                    ));
+                }
+                Ok(ms)
+            }
+            other => Err(anyhow!(
+                "Server_ServerStatus_CurrentTime had unexpected type: {other:?}"
+            )),
+        }
     }
 
     /// Reads the server's NamespaceArray so `ns_uri` can be resolved to an index.

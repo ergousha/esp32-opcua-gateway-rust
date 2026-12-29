@@ -879,6 +879,76 @@ async fn steady_tag_checkpoint_emits_while_connected_and_stops_on_disconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn steady_tag_checkpoint_uses_server_clock_not_stale_value_age() {
+    let server = TestServer::start(opcua_test_server::Options::loopback())
+        .await
+        .unwrap();
+    server.set_frozen(true);
+    // Let Line1.Static sit unchanged so its source timestamp is already old at connect.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+
+    // Skew the gateway clock 10 minutes ahead of the server to prove checkpoints
+    // follow the measured server offset rather than the gateway wall clock or
+    // the stale value's age.
+    let mut options = gateway_opcua::Options::new("test");
+    options.clock = std::sync::Arc::new(|| gateway_opcua::system_clock_ms() + 600_000);
+    let (client, driver) = gateway_opcua::new(options);
+    gateway_opcua::spawn_thread(driver, "opcua-skewed", 4 * 1024 * 1024).unwrap();
+
+    let connect_wall_ms = gateway_opcua::system_clock_ms();
+    let tags = vec![tag_with("Line1.Static", 250, None)];
+    let config = common::config_for(
+        &server.endpoint(),
+        server.namespace_index(),
+        1,
+        &tags,
+        |d| {
+            d.max_silence_s = 2;
+        },
+    );
+    client.apply(config).unwrap();
+    wait_for(&client, "running on cfg v1", secs(20), |r| {
+        r.state_is("running") && r.cfg_v == 1
+    })
+    .await;
+
+    let deadline = Instant::now() + secs(8);
+    let mut samples = Vec::new();
+    let mut checkpoint_wall_ms = None;
+    while Instant::now() < deadline {
+        let batch = client.drain(usize::MAX);
+        if !batch.is_empty() {
+            samples.extend(batch);
+            if samples.len() >= 2 {
+                checkpoint_wall_ms = Some(gateway_opcua::system_clock_ms());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        samples.len() >= 2,
+        "expected initial + checkpoint sample, got {samples:?}"
+    );
+    let recv_ms = checkpoint_wall_ms.unwrap();
+    assert!(
+        samples[0].ts_ms <= connect_wall_ms - 3_000,
+        "expected initial source timestamp to be >=3 s old at connect (initial={}, connect={connect_wall_ms})",
+        samples[0].ts_ms
+    );
+    assert!(
+        (samples[1].ts_ms - recv_ms).abs() < 1_500,
+        "checkpoint should match server wall clock (checkpoint={}, wall={recv_ms}, diff={} ms)",
+        samples[1].ts_ms,
+        samples[1].ts_ms - recv_ms
+    );
+
+    client.disable().ok();
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reported_srv_publish_ms_reflects_server_revised_minimum() {
     let rig = Rig::start().await;
     let tags = vec![

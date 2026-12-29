@@ -194,14 +194,14 @@ struct Session {
     instance: InstanceSettings,
     /// Config version the subscriptions belong to.
     cfg_version: u32,
+    /// Measured `server_time_ms - gateway_time_ms` offset from connect.
+    clock_offset_ms: i64,
     synced: Synced,
 }
 
 struct LastObservation {
     /// Original server source timestamp of the observation.
     source_ts_ms: i64,
-    /// Local gateway clock reading when the observation arrived.
-    received_ms: i64,
     /// Local gateway clock reading when the tag was last emitted (live or checkpoint).
     last_emitted_ms: i64,
     value: TagValue,
@@ -321,7 +321,6 @@ fn make_sink(
             id,
             LastObservation {
                 source_ts_ms: obs_source_ts_ms,
-                received_ms: now,
                 last_emitted_ms: now,
                 value: obs_value,
                 status: obs_status,
@@ -337,9 +336,10 @@ const HOUR_BOUNDARY_DELAY_MS: i64 = 300_000;
 ///
 /// Fires one poll period early (`max_silence_ms - poll_period_ms`) so the gap
 /// between emissions never drifts past `max_silence_ms`. When configured for
-/// hourly or longer silence intervals, also fires shortly after crossing a UTC
-/// hour boundary (once 5 minutes into the new hour) so every hourly S3
-/// partition receives at least one observation per active tag.
+/// the default 1-hour interval (`max_silence_ms == HOUR_MS`), also fires
+/// shortly after crossing a UTC hour boundary (once 5 minutes into the new
+/// hour) so every hourly S3 partition receives at least one observation per
+/// active tag; longer intervals above 3,600 s are respected as configured.
 fn is_checkpoint_due(
     last_emitted_ms: i64,
     now_ms: i64,
@@ -350,7 +350,7 @@ fn is_checkpoint_due(
     if now_ms.saturating_sub(last_emitted_ms) >= due_after_ms {
         return true;
     }
-    if max_silence_ms >= HOUR_MS && now_ms > last_emitted_ms {
+    if max_silence_ms == HOUR_MS && now_ms > last_emitted_ms {
         let prev_hour = last_emitted_ms.div_euclid(HOUR_MS);
         let curr_hour = now_ms.div_euclid(HOUR_MS);
         if curr_hour > prev_hour && now_ms.rem_euclid(HOUR_MS) >= HOUR_BOUNDARY_DELAY_MS {
@@ -360,10 +360,11 @@ fn is_checkpoint_due(
     false
 }
 
-/// Projects a checkpoint timestamp onto the server's clock to preserve
-/// ordering even when the PLC and gateway clocks differ.
-fn checkpoint_source_ts_ms(source_ts_ms: i64, received_ms: i64, now_ms: i64) -> i64 {
-    source_ts_ms.saturating_add(now_ms.saturating_sub(received_ms))
+/// Projects a checkpoint timestamp onto the server's clock using the offset
+/// measured on connect, clamped so it never precedes the value's own source
+/// timestamp.
+fn checkpoint_source_ts_ms(source_ts_ms: i64, now_ms: i64, clock_offset_ms: i64) -> i64 {
+    now_ms.saturating_add(clock_offset_ms).max(source_ts_ms)
 }
 
 fn emit_checkpoints(
@@ -387,7 +388,7 @@ fn emit_checkpoints(
         for (&id, obs) in map.iter_mut() {
             if is_checkpoint_due(obs.last_emitted_ms, now, max_silence_ms, poll_period_ms) {
                 obs.last_emitted_ms = now;
-                let ts_ms = checkpoint_source_ts_ms(obs.source_ts_ms, obs.received_ms, now);
+                let ts_ms = checkpoint_source_ts_ms(obs.source_ts_ms, now, session.clock_offset_ms);
                 out.push(Sample {
                     id,
                     ts_ms,
@@ -423,11 +424,30 @@ async fn connect_and_sync(
     let session_name = format!("esp32-gw-v{}", config.settings.cfg.v);
     let connection = Connection::connect(&config.settings.instance, &session_name).await?;
 
+    let t0 = (clock)();
+    let clock_offset_ms = match connection.server_time_ms().await {
+        Ok(server_ms) => {
+            let t1 = (clock)();
+            let local_mid = t0.saturating_add(t1.saturating_sub(t0) / 2);
+            let offset = server_ms.saturating_sub(local_mid);
+            log::info!("OPC UA server clock offset: {offset} ms");
+            offset
+        }
+        Err(e) => {
+            log::warn!(
+                "could not read Server_ServerStatus_CurrentTime ({e:#}); \
+                 assuming zero clock offset for checkpoints"
+            );
+            0
+        }
+    };
+
     match sync(shared, &connection, config, clock).await {
         Ok(synced) => Ok(Session {
             connection,
             instance: config.settings.instance.clone(),
             cfg_version: config.settings.cfg.v,
+            clock_offset_ms,
             synced,
         }),
         Err(e) => {
@@ -477,7 +497,10 @@ async fn resync(
     // keep reporting removed tags, and on the device they leak heap with every
     // reconfiguration.
     let Session {
-        connection, synced, ..
+        connection,
+        clock_offset_ms,
+        synced,
+        ..
     } = session;
     synced.live.store(false, Ordering::SeqCst);
     let rebuilt = match connection.delete_subscriptions(&synced.subscriptions).await {
@@ -489,6 +512,7 @@ async fn resync(
             connection,
             instance: config.settings.instance.clone(),
             cfg_version: config.settings.cfg.v,
+            clock_offset_ms,
             synced,
         }),
         Err(e) => {
@@ -653,18 +677,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checkpoint_stays_on_source_clock_when_plc_lags_gateway() {
-        // PLC is 10 minutes behind gateway clock.
-        let plc_initial = 1_000_000;
-        let gw_received = plc_initial + 600_000;
-        let gw_checkpoint = gw_received + 300_000;
-        let checkpoint_ts = checkpoint_source_ts_ms(plc_initial, gw_received, gw_checkpoint);
-        let plc_next_real_change = plc_initial + 360_000;
+    fn checkpoint_uses_clock_offset_not_stale_value_age() {
+        let three_days_ms = 3 * 24 * HOUR_MS;
+        let now_ms = 1_700_000_000_000;
+        let stale_source_ts_ms = now_ms - three_days_ms;
 
-        assert_eq!(checkpoint_ts, plc_initial + 300_000);
+        // Identical clocks, value already 3 days old at connect: checkpoint
+        // must be stamped at current wall time, not 3 days in the past.
+        assert_eq!(
+            checkpoint_source_ts_ms(stale_source_ts_ms, now_ms, 0),
+            now_ms
+        );
+
+        // PLC lags gateway by 10 minutes, value already 3 days old at connect:
+        // checkpoint must land at PLC's current time, strictly after the stale
+        // source timestamp and before a subsequent PLC write.
+        let offset_ms = -600_000;
+        let plc_now_ms = now_ms + offset_ms;
+        let checkpoint_ts = checkpoint_source_ts_ms(stale_source_ts_ms, now_ms, offset_ms);
+        let plc_next_real_change = plc_now_ms + 60_000;
+        assert_eq!(checkpoint_ts, plc_now_ms);
+        assert!(checkpoint_ts > stale_source_ts_ms);
+        assert!(checkpoint_ts < plc_next_real_change);
+
+        // Zero-offset fallback when source timestamp is ahead of local clock:
+        // clamped so checkpoints never move backwards relative to source_ts_ms.
+        let future_source_ts_ms = now_ms + 120_000;
+        assert_eq!(
+            checkpoint_source_ts_ms(future_source_ts_ms, now_ms, 0),
+            future_source_ts_ms
+        );
+    }
+
+    #[test]
+    fn max_silence_above_one_hour_is_respected() {
+        let poll_period_ms = 60_000;
+        let start_ms = 0;
+
+        let simulate = |max_silence_s: i64| -> Vec<i64> {
+            let max_silence_ms = max_silence_s * 1_000;
+            let mut last_emitted_ms = start_ms;
+            let mut emitted = Vec::new();
+            for tick in 1..=(24 * 60) {
+                let now_ms = start_ms + tick * poll_period_ms;
+                if is_checkpoint_due(last_emitted_ms, now_ms, max_silence_ms, poll_period_ms) {
+                    last_emitted_ms = now_ms;
+                    emitted.push(now_ms);
+                }
+            }
+            emitted
+        };
+
+        let hourly = simulate(3_600);
         assert!(
-            checkpoint_ts < plc_next_real_change,
-            "checkpoint must stay ordered before subsequent PLC write"
+            hourly.len() >= 24,
+            "1 h interval covers every hour, got {}",
+            hourly.len()
+        );
+        let covered_hours: std::collections::HashSet<i64> = std::iter::once(start_ms)
+            .chain(hourly.iter().copied())
+            .filter(|&ts| ts < 24 * HOUR_MS)
+            .map(|ts| ts.div_euclid(HOUR_MS))
+            .collect();
+        assert_eq!(covered_hours.len(), 24, "1 h interval covers hours 0..24");
+        assert_eq!(
+            simulate(7_200).len(),
+            12,
+            "2 h interval must not fire every hour"
+        );
+        assert_eq!(
+            simulate(86_400).len(),
+            1,
+            "24 h interval must not fire every hour"
         );
     }
 
