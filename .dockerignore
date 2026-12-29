@@ -2,6 +2,8 @@ target/
 .embuild/
 .git/
 gateway-hil/artifacts/
-cloud/
+cloud/.terraform/
+web/node_modules/
+web/dist/
 docs/
 hardware/

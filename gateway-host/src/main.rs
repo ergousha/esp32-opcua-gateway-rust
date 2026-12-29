@@ -106,6 +106,8 @@ pub struct RunArgs {
 enum OutputFormat {
     Csv,
     Json,
+    /// Full `BrowseReport` JSON including `truncated`, `visited_nodes`, and `failed_nodes`.
+    JsonReport,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -179,6 +181,7 @@ async fn run_browse(args: BrowseArgs) -> Result<()> {
     let rendered = match args.format {
         OutputFormat::Csv => browse::format_csv(&report.tags),
         OutputFormat::Json => browse::format_json(&report.tags)?,
+        OutputFormat::JsonReport => serde_json::to_string_pretty(&report)?,
     };
 
     if let Some(path) = args.out {

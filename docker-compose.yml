@@ -12,17 +12,58 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: gateway
     entrypoint: ["/usr/local/bin/opcua-test-server"]
-    command: ["--bind", "0.0.0.0", "--port", "4855", "--host", "opcua-test-server"]
+    command:
+      - "--bind"
+      - "0.0.0.0"
+      - "--port"
+      - "4855"
+      - "--host"
+      - "opcua-test-server"
+      - "--profile"
+      - "perf"
+      - "--tags"
+      - "250"
+      - "--control-port"
+      - "8090"
     ports:
       - "127.0.0.1:4855:4855"
+      - "127.0.0.1:8090:8090"
     stdin_open: true
+    restart: unless-stopped
+
+  gateway-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: gateway-api
+    command:
+      - "--local"
+      - "--listen"
+      - ":8080"
+      - "--mqtt-url"
+      - "tcp://mosquitto:1883"
+      - "--state-dir"
+      - "/var/lib/gateway-api"
+      - "--default-thing"
+      - "local-gw"
+      - "--browse-bin"
+      - "/usr/local/bin/gateway-host"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - gateway-api-state:/var/lib/gateway-api
+    depends_on:
+      - mosquitto
+      - opcua-test-server
     restart: unless-stopped
 
   gateway-host:
     build:
       context: .
       dockerfile: Dockerfile
+      target: gateway
     command:
       - "run"
       - "--thing"
@@ -42,8 +83,20 @@ services:
     depends_on:
       - mosquitto
       - opcua-test-server
+      - gateway-api
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      - gateway-api
     restart: unless-stopped
 
 volumes:
   mosquitto-data:
   gateway-state:
+  gateway-api-state:

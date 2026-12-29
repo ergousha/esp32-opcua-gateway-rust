@@ -1,0 +1,176 @@
+{
+  "valid": [
+    {
+      "name": "mixed_groups_deadband_canonicalization_and_id_types",
+      "thing": "gw-1",
+      "version": 7,
+      "limits": { "max_tags": 250, "max_bundle_bytes": 10240 },
+      "instance": {
+        "endpoint": "opc.tcp://172.17.0.1:4855",
+        "ns": 2,
+        "ns_uri": "urn:example:server",
+        "id_type": "s",
+        "sec_mode": "None",
+        "sec_policy": "None",
+        "session_timeout_ms": 60000,
+        "keepalive_ms": 10000,
+        "publish_ms": 1000
+      },
+      "telemetry": {
+        "topic": "$aws/rules/gateway_opcua_telemetry_ingest/gw-1",
+        "qos": 1,
+        "batch_max_items": 1000,
+        "batch_max_bytes": 3700,
+        "batch_max_age_ms": 60000,
+        "max_silence_s": 3600
+      },
+      "tags": [
+        {
+          "tag_uuid": "01950000-0000-7000-8000-000000000004",
+          "alias": 4,
+          "address": "4711",
+          "scan_rate_ms": 250,
+          "id_type": "i",
+          "data_type": "Double",
+          "enabled": true
+        },
+        {
+          "tag_uuid": "01950000-0000-7000-8000-000000000002",
+          "alias": 2,
+          "address": "Chan1.Dev1.Temp",
+          "scan_rate_ms": 1000,
+          "deadband": 0.5,
+          "id_type": "s",
+          "data_type": "Double",
+          "enabled": true
+        },
+        {
+          "tag_uuid": "01950000-0000-7000-8000-000000000001",
+          "alias": 1,
+          "address": "Chan1.Dev1.Status",
+          "scan_rate_ms": 1000,
+          "deadband": 0.0,
+          "data_type": "Boolean",
+          "enabled": true
+        },
+        {
+          "tag_uuid": "01950000-0000-7000-8000-000000000003",
+          "alias": 3,
+          "address": "fast",
+          "scan_rate_ms": 250,
+          "data_type": "Int32",
+          "enabled": true
+        },
+        {
+          "tag_uuid": "01950000-0000-7000-8000-000000000005",
+          "alias": 5,
+          "address": "disabled_tag",
+          "scan_rate_ms": 1000,
+          "data_type": "Double",
+          "enabled": false
+        }
+      ],
+      "expected_bundle_json": "{\"v\":7,\"g\":[{\"r\":250,\"id\":[3],\"a\":[\"fast\"]},{\"r\":250,\"i\":\"i\",\"id\":[4],\"a\":[\"4711\"]},{\"r\":1000,\"id\":[1],\"a\":[\"Chan1.Dev1.Status\"]},{\"r\":1000,\"d\":0.5,\"id\":[2],\"a\":[\"Chan1.Dev1.Temp\"]}]}",
+      "expected_sha256": "735bd2a415872b9837da244470a296ec9ba87898f363c407d318a15fce2b6896",
+      "expected_expanded": [
+        { "id": 3, "address": "fast", "node_id": "ns=2;s=fast", "scan_rate_ms": 250, "deadband": null },
+        { "id": 4, "address": "4711", "node_id": "ns=2;i=4711", "scan_rate_ms": 250, "deadband": null },
+        { "id": 1, "address": "Chan1.Dev1.Status", "node_id": "ns=2;s=Chan1.Dev1.Status", "scan_rate_ms": 1000, "deadband": null },
+        { "id": 2, "address": "Chan1.Dev1.Temp", "node_id": "ns=2;s=Chan1.Dev1.Temp", "scan_rate_ms": 1000, "deadband": 0.5 }
+      ]
+    },
+    {
+      "name": "deterministic_alias_sort_within_group",
+      "thing": "local-gw",
+      "version": 1,
+      "limits": { "max_tags": 250, "max_bundle_bytes": 10240 },
+      "instance": {
+        "endpoint": "opc.tcp://opcua-test-server:4855",
+        "ns": 2,
+        "id_type": "s",
+        "sec_mode": "None",
+        "sec_policy": "None",
+        "session_timeout_ms": 60000,
+        "keepalive_ms": 10000,
+        "publish_ms": 1000
+      },
+      "telemetry": {
+        "topic": "dt/local-gw/opcua",
+        "qos": 1,
+        "batch_max_items": 1000,
+        "batch_max_bytes": 3700,
+        "batch_max_age_ms": 60000,
+        "max_silence_s": 3600
+      },
+      "tags": [
+        {
+          "tag_uuid": "01950000-0000-7000-8000-000000000010",
+          "alias": 10,
+          "address": "TagB",
+          "scan_rate_ms": 1000,
+          "enabled": true
+        },
+        {
+          "tag_uuid": "01950000-0000-7000-8000-000000000002",
+          "alias": 2,
+          "address": "TagA",
+          "scan_rate_ms": 1000,
+          "enabled": true
+        }
+      ],
+      "expected_bundle_json": "{\"v\":1,\"g\":[{\"r\":1000,\"id\":[2,10],\"a\":[\"TagA\",\"TagB\"]}]}",
+      "expected_sha256": "28dab67381736ad81e090dcbe59adc423242f6a391dc39bf97db4f3a4bf17917",
+      "expected_expanded": [
+        { "id": 2, "address": "TagA", "node_id": "ns=2;s=TagA", "scan_rate_ms": 1000, "deadband": null },
+        { "id": 10, "address": "TagB", "node_id": "ns=2;s=TagB", "scan_rate_ms": 1000, "deadband": null }
+      ]
+    }
+  ],
+  "invalid_bundles": [
+    {
+      "name": "negative_deadband",
+      "ns": 2,
+      "id_type": "s",
+      "bundle_json": "{\"v\":1,\"g\":[{\"r\":1000,\"d\":-0.1,\"id\":[1],\"a\":[\"a\"]}]}"
+    },
+    {
+      "name": "zero_alias",
+      "ns": 2,
+      "id_type": "s",
+      "bundle_json": "{\"v\":1,\"g\":[{\"r\":1000,\"id\":[0],\"a\":[\"a\"]}]}"
+    },
+    {
+      "name": "duplicate_alias",
+      "ns": 2,
+      "id_type": "s",
+      "bundle_json": "{\"v\":1,\"g\":[{\"r\":1000,\"id\":[1,1],\"a\":[\"a\",\"b\"]}]}"
+    },
+    {
+      "name": "duplicate_address",
+      "ns": 2,
+      "id_type": "s",
+      "bundle_json": "{\"v\":1,\"g\":[{\"r\":1000,\"id\":[1,2],\"a\":[\"a\",\"a\"]}]}"
+    },
+    {
+      "name": "scan_rate_too_low",
+      "ns": 2,
+      "id_type": "s",
+      "bundle_json": "{\"v\":1,\"g\":[{\"r\":49,\"id\":[1],\"a\":[\"a\"]}]}"
+    },
+    {
+      "name": "bad_numeric_node_id",
+      "ns": 2,
+      "id_type": "i",
+      "bundle_json": "{\"v\":1,\"g\":[{\"r\":1000,\"id\":[1],\"a\":[\"not_a_number\"]}]}"
+    }
+  ],
+  "invalid_topics": [
+    "",
+    "dt/+/opcua",
+    "dt/gw/#",
+    "$aws/rules/other_rule/gw",
+    "$aws/rules/gateway_only",
+    "$aws/rules/gateway_a-b/gw",
+    "$aws/things/gw/shadow/update"
+  ]
+}
