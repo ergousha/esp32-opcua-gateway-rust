@@ -1,4 +1,6 @@
 .terraform/
+.build/
+lambda/*/bootstrap
 *.tfstate
 *.tfstate.*
 *.tfvars

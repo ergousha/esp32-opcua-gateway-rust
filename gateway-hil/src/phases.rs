@@ -5,8 +5,8 @@
 //! applied. Each is individually selectable with `--phases`.
 //!
 //! Everything is asserted from OUTSIDE the firmware — the shadow's `reported`
-//! block, telemetry in CloudWatch, the serial log — because nothing in
-//! production can reach inside the device either.
+//! block, telemetry in S3 (`gateway-telemetry-<account>`), the serial log —
+//! because nothing in production can reach inside the device either.
 
 use std::time::Duration;
 
@@ -146,6 +146,7 @@ impl Ctx {
     ) -> Result<Bundle> {
         let bundle = documents::bundle(&self.thing, version, tags);
         let mut desired = Desired::new(self.server.endpoint(), self.server.namespace_index());
+        desired.topic_override = Some(documents::basic_ingest_telemetry_topic(&self.thing));
         tweak(&mut desired);
         // Recorded first: a publish that failed or was interrupted may still
         // have landed, and the restore has to come after it and clean it up.
@@ -493,10 +494,10 @@ async fn provision(ctx: &mut Ctx) -> Result<PhaseResult> {
 /// The actual bytes that reached AWS, per value type.
 async fn telemetry(ctx: &mut Ctx) -> Result<PhaseResult> {
     let mut r = PhaseResult::new("telemetry");
-    // Never older than the run: batches from an earlier run on the same log
-    // group would otherwise be judged against this run's configuration.
+    // Never older than the run: batches from an earlier run in S3 would
+    // otherwise be judged against this run's configuration.
     let start = (now_ms() - 120_000).max(ctx.t0_ms);
-    info("waiting for batches to land in CloudWatch (the IoT rule hop lags)…");
+    info("waiting for batches to land in S3 (Firehose buffers up to firehose_buffer_interval_s)…");
     let batches = ctx
         .cloud
         .wait_for_telemetry(start, 3, Duration::from_secs(180))
@@ -901,17 +902,19 @@ async fn disable(ctx: &mut Ctx) -> Result<PhaseResult> {
         format!("state={}", reported["state"]),
     );
 
-    // Batches published just BEFORE the disable land in CloudWatch a few
-    // seconds late; let the pipeline drain before measuring silence.
-    info("letting the CloudWatch pipeline drain before measuring silence…");
+    // Batches published just BEFORE the disable may still be buffered in
+    // Firehose; `telemetry_since(start)` filters strictly by `rx_ts_ms >= start`
+    // (the IoT arrival timestamp), so waiting past one 60 s HIL Firehose flush
+    // proves no new messages arrived after disable.
+    info("letting in-flight publishes settle before measuring S3 telemetry silence…");
     tokio::time::sleep(Duration::from_secs(30)).await;
     let start = now_ms();
-    tokio::time::sleep(Duration::from_secs(45)).await;
+    tokio::time::sleep(Duration::from_secs(75)).await;
     let quiet = ctx.cloud.telemetry_since(start).await;
     r.check(
         "telemetry stopped while disabled",
         quiet.is_empty(),
-        format!("{} batches in 45 s", quiet.len()),
+        format!("{} batches in 75 s", quiet.len()),
     );
 
     ctx.publish_config(8, &present, |_| {}).await?;

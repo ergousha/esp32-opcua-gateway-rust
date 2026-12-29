@@ -25,7 +25,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # advisories). `default-https-client` is the current hyper 1 + rustls 0.23 one.
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "sso"] }
 aws-sdk-iotdataplane = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-sdk-cloudwatchlogs = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-sts = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+serde = { version = "1", features = ["derive"] }
 gateway-core = { path = "../gateway-core" }
 gateway-opcua = { path = "../gateway-opcua" }
 opcua-test-server = { path = "../opcua-test-server" }
@@ -38,3 +40,6 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tokio = { version = "1", features = ["signal"] }
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	awsiot "github.com/aws/aws-sdk-go-v2/service/iot"
@@ -111,6 +112,7 @@ func runLambda() {
 	}
 
 	table := mustEnv("CONFIG_TABLE")
+	iotEndpoint := strings.TrimSpace(os.Getenv("IOT_ENDPOINT"))
 	fleetGroup := os.Getenv("FLEET_GROUP")
 	excludedGroup := os.Getenv("EXCLUDED_GROUP")
 	telemetryBucket := os.Getenv("TELEMETRY_BUCKET")
@@ -128,9 +130,14 @@ func runLambda() {
 	defaultTenant := envOr("DEFAULT_TENANT_ID", "default")
 
 	ddbRepo := repo.NewDynamoRepo(dynamodb.NewFromConfig(awsCfg), table)
+	iotDataClient := iotdataplane.NewFromConfig(awsCfg, func(o *iotdataplane.Options) {
+		if iotEndpoint != "" {
+			o.BaseEndpoint = aws.String("https://" + strings.TrimPrefix(iotEndpoint, "https://"))
+		}
+	})
 	awsClient := iot.NewAWSIoTClient(iot.AWSClientOptions{
 		IoT:             awsiot.NewFromConfig(awsCfg),
-		IoTData:         iotdataplane.NewFromConfig(awsCfg),
+		IoTData:         iotDataClient,
 		S3:              s3.NewFromConfig(awsCfg),
 		FleetGroup:      fleetGroup,
 		ExcludedGroup:   excludedGroup,

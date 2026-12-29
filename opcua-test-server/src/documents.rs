@@ -147,9 +147,17 @@ pub fn bundle_topic(thing: &str, version: u32) -> String {
     format!("cmd/{thing}/opcua/tags/v{version}")
 }
 
-/// Telemetry topic of `thing`.
+/// Telemetry topic of `thing` (standard MQTT broker topic).
 pub fn telemetry_topic(thing: &str) -> String {
     format!("dt/{thing}/opcua")
+}
+
+/// Basic Ingest telemetry topic targeting `gateway_opcua_telemetry_ingest`.
+///
+/// Bypasses the AWS IoT Core messaging fee and avoids double-counting in
+/// `esp32-ztp-guard-publish-*`.
+pub fn basic_ingest_telemetry_topic(thing: &str) -> String {
+    format!("$aws/rules/gateway_opcua_telemetry_ingest/{thing}")
 }
 
 /// Knobs for `state.desired`.
@@ -186,6 +194,9 @@ pub struct Desired {
     pub batch_max_age_ms: u64,
     /// Steady-tag checkpoint interval in seconds (`0` disables).
     pub max_silence_s: u32,
+    /// Optional telemetry topic override (e.g. Basic Ingest
+    /// `$aws/rules/gateway_opcua_telemetry_ingest/<thing>`).
+    pub topic_override: Option<String>,
     /// Replaces the bundle's real digest in `cfg.sha256`.
     pub sha256_override: Option<String>,
 }
@@ -207,6 +218,7 @@ impl Desired {
             batch_max_bytes: 3_700,
             batch_max_age_ms: 2_000,
             max_silence_s: 3_600,
+            topic_override: None,
             sha256_override: None,
         }
     }
@@ -227,11 +239,16 @@ impl Desired {
             instance["ns_uri"] = json!(uri);
         }
 
+        let topic = self
+            .topic_override
+            .clone()
+            .unwrap_or_else(|| telemetry_topic(thing));
+
         json!({
             "enabled": self.enabled,
             "instance": instance,
             "telemetry": {
-                "topic": telemetry_topic(thing),
+                "topic": topic,
                 "qos": 1,
                 "batch_max_items": self.batch_max_items,
                 "batch_max_bytes": self.batch_max_bytes,
