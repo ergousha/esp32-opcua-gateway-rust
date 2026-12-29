@@ -10,28 +10,36 @@
 //!   device that reboots gets it without any request/response dance.
 //!
 //! Everything here goes through IAM-authorised HTTPS — `UpdateThingShadow`,
-//! `GetThingShadow`, `Publish` with `retain`, `GetRetainedMessage`, and
-//! CloudWatch `FilterLogEvents` — so the harness needs no device certificate
-//! of its own. Telemetry is observed through the `dt/+/opcua` IoT rule rather
-//! than by subscribing, which is what keeps that true.
+//! `GetThingShadow`, `Publish` with `retain`, `GetRetainedMessage`, and S3
+//! `ListObjectsV2`/`GetObject` on the real production ingest bucket
+//! `gateway-telemetry-<account>` — so the harness needs no device certificate
+//! of its own. Telemetry is observed through the production pipeline
+//! (`gateway_opcua_telemetry_ingest` -> Firehose -> `gateway-ingest` -> S3).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use aws_sdk_iotdataplane::primitives::Blob;
+use chrono::{DateTime, Timelike};
 use gateway_core::batcher::decompress_gzip;
-use gateway_core::codec::base64_decode;
 use gateway_core::shadow::SHADOW_NAME;
 use opcua_test_server::documents::Bundle;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// CloudWatch log group fed by the `dt/+/opcua` IoT rule
-/// `gateway_opcua_telemetry_to_logs` (this repository's `cloud/`). That rule is
-/// OFF by default (it costs per message): before a HIL run, enable it with
-/// `terraform apply -var debug_telemetry_logs=true` in `cloud/`, or the
-/// telemetry phases fail and `disable` passes vacuously.
-pub const TELEMETRY_LOG_GROUP: &str = "/esp32-ztp/opcua-telemetry";
+/// Key prefix of Hive-partitioned `.ndjson.gz` telemetry objects written by
+/// Amazon Data Firehose (`gateway-telemetry`).
+pub const TELEMETRY_PREFIX: &str = "telemetry/";
+
+/// Maximum decompressed size of a single Firehose `.ndjson.gz` object.
+const MAX_OBJECT_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum S3 listing pages per `telemetry_since` call.
+const MAX_S3_LIST_PAGES: usize = 50;
+
+/// Maximum S3 objects downloaded per `telemetry_since` call.
+const MAX_S3_OBJECTS_PER_POLL: usize = 200;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -40,11 +48,28 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Thin wrapper over the two AWS APIs the harness needs.
+/// Canonical enriched NDJSON row emitted by `gateway-ingest` into S3.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EnrichedRow {
+    pub thing: String,
+    #[serde(default)]
+    pub tag_uuid: Option<String>,
+    pub alias: u32,
+    pub cfg_v: u32,
+    pub batch_ts_ms: i64,
+    pub ts_ms: i64,
+    pub rx_ts_ms: i64,
+    pub value: Value,
+    #[serde(default)]
+    pub status: u32,
+}
+
+/// Thin wrapper over the AWS APIs the harness needs (IoT Data Plane + S3).
 pub struct Cloud {
     thing: String,
+    telemetry_bucket: String,
     data: aws_sdk_iotdataplane::Client,
-    logs: aws_sdk_cloudwatchlogs::Client,
+    s3: aws_sdk_s3::Client,
     /// Reject a `reported` block AWS last wrote before this instant.
     fresh_since_ms: Option<i64>,
     /// When AWS last wrote any `reported` field, as of the latest poll.
@@ -55,7 +80,15 @@ impl Cloud {
     /// Credentials come from the usual chain (`source aws-env.sh`, a profile,
     /// SSO…). `iot_endpoint` is the account's ATS data endpoint — the same
     /// host the firmware's MQTT connection uses.
-    pub async fn new(thing: &str, region: &str, iot_endpoint: &str) -> Result<Self> {
+    ///
+    /// When `telemetry_bucket` is `None`, resolves `gateway-telemetry-<account>`
+    /// via STS `GetCallerIdentity`.
+    pub async fn new(
+        thing: &str,
+        region: &str,
+        iot_endpoint: &str,
+        telemetry_bucket: Option<&str>,
+    ) -> Result<Self> {
         let shared = aws_config::from_env()
             .region(aws_config::Region::new(region.to_string()))
             .load()
@@ -63,13 +96,34 @@ impl Cloud {
         let data_config = aws_sdk_iotdataplane::config::Builder::from(&shared)
             .endpoint_url(format!("https://{iot_endpoint}"))
             .build();
+        let bucket = match telemetry_bucket.filter(|s| !s.is_empty()) {
+            Some(b) => b.to_string(),
+            None => {
+                let sts = aws_sdk_sts::Client::new(&shared);
+                let ident = sts
+                    .get_caller_identity()
+                    .send()
+                    .await
+                    .context("STS GetCallerIdentity (pass --telemetry-bucket to skip)")?;
+                let account = ident
+                    .account()
+                    .ok_or_else(|| anyhow!("STS GetCallerIdentity returned no account ID"))?;
+                format!("gateway-telemetry-{account}")
+            }
+        };
         Ok(Self {
             thing: thing.to_string(),
+            telemetry_bucket: bucket,
             data: aws_sdk_iotdataplane::Client::from_conf(data_config),
-            logs: aws_sdk_cloudwatchlogs::Client::new(&shared),
+            s3: aws_sdk_s3::Client::new(&shared),
             fresh_since_ms: None,
             last_reported_ts_ms: None,
         })
+    }
+
+    /// Name of the private S3 bucket queried for delivered telemetry objects.
+    pub fn telemetry_bucket(&self) -> &str {
+        &self.telemetry_bucket
     }
 
     /// Treats any `reported` block older than `t0_ms` as no report at all.
@@ -145,7 +199,7 @@ impl Cloud {
 
     /// Turns the platform's telemetry switch (`platform` shadow,
     /// `desired.telemetry.enabled`) on or off. The firmware publishes OPC UA
-    /// batches only while it is on, and the run reads them back from Logs.
+    /// batches only while it is on, and the run reads them back from S3.
     pub async fn set_platform_telemetry(&self, enabled: bool) -> Result<()> {
         let payload = serde_json::to_vec(
             &json!({ "state": { "desired": { "telemetry": { "enabled": enabled } } } }),
@@ -249,42 +303,101 @@ impl Cloud {
         (false, last)
     }
 
-    // -- telemetry observation --------------------------------------------
+    // -- telemetry observation (S3 Firehose ingest) -----------------------
 
-    /// Batches the `dt/+/opcua` IoT rule wrote to CloudWatch Logs, oldest
-    /// first.
+    /// Reads delivered `.ndjson.gz` objects from `gateway-telemetry-<account>`
+    /// using a `StartAfter`-cursored `ListObjectsV2` anchored to `start_ms`'s
+    /// UTC hour partition, filtering objects to `LastModified >= start_ms` and
+    /// rows strictly to `row.thing == self.thing && row.rx_ts_ms >= start_ms`.
+    ///
+    /// Reconstructs batches oldest-first in the wire shape `phases.rs` checks:
+    /// `{"t": batch_ts_ms, "v": cfg_v, "thing": thing, "ts": rx_ts_ms, "d": [...]}`.
     pub async fn telemetry_since(&self, start_ms: i64) -> Vec<Value> {
-        const LIMIT: usize = 2_000;
-        let mut batches = Vec::new();
-        let mut pages = self
-            .logs
-            .filter_log_events()
-            .log_group_name(TELEMETRY_LOG_GROUP)
-            .start_time(start_ms)
-            .into_paginator()
-            .send();
-        while let Some(page) = pages.next().await {
-            let page = match page {
-                Ok(p) => p,
+        let start_after = start_after_key(start_ms);
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+
+        for _ in 0..MAX_S3_LIST_PAGES {
+            let mut req = self
+                .s3
+                .list_objects_v2()
+                .bucket(&self.telemetry_bucket)
+                .prefix(TELEMETRY_PREFIX)
+                .start_after(&start_after)
+                .max_keys(1000);
+            if let Some(tok) = continuation.take() {
+                req = req.continuation_token(tok);
+            }
+            let out = match req.send().await {
+                Ok(o) => o,
                 Err(e) => {
-                    log::warn!("FilterLogEvents failed: {e}");
+                    log::warn!(
+                        "S3 ListObjectsV2 failed on bucket {}: {e:#}",
+                        self.telemetry_bucket
+                    );
                     break;
                 }
             };
-            for event in page.events() {
-                if let Some(batch) = event.message().and_then(decode_log_event) {
-                    batches.push(batch);
+            for obj in out.contents() {
+                let Some(key) = obj.key() else { continue };
+                let last_mod_ms = obj
+                    .last_modified()
+                    .and_then(|t| t.to_millis().ok())
+                    .unwrap_or(0);
+                if last_mod_ms < start_ms {
+                    continue;
                 }
+                keys.push(key.to_string());
             }
-            if batches.len() >= LIMIT {
+            if out.is_truncated() != Some(true) {
+                break;
+            }
+            continuation = out.next_continuation_token().map(str::to_string);
+            if continuation.is_none() {
                 break;
             }
         }
-        batches
+
+        if keys.len() > MAX_S3_OBJECTS_PER_POLL {
+            let drop_n = keys.len() - MAX_S3_OBJECTS_PER_POLL;
+            keys.drain(..drop_n);
+        }
+
+        let mut rows = Vec::new();
+        for key in keys {
+            let out = match self
+                .s3
+                .get_object()
+                .bucket(&self.telemetry_bucket)
+                .key(&key)
+                .send()
+                .await
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    log::warn!("S3 GetObject failed for {key}: {e:#}");
+                    continue;
+                }
+            };
+            let bytes = match out.body.collect().await {
+                Ok(b) => b.into_bytes(),
+                Err(e) => {
+                    log::warn!("reading S3 body for {key} failed: {e:#}");
+                    continue;
+                }
+            };
+            match parse_s3_ndjson_rows(&self.thing, start_ms, &bytes, key.ends_with(".gz")) {
+                Ok(mut parsed) => rows.append(&mut parsed),
+                Err(e) => log::warn!("decoding S3 telemetry object {key} failed: {e:#}"),
+            }
+        }
+
+        group_enriched_rows_into_batches(rows)
     }
 
-    /// Waits until at least `minimum` batches have landed; the IoT rule →
-    /// CloudWatch hop lags a few seconds behind the publish.
+    /// Waits until at least `minimum` batches have landed in S3; the IoT Rule
+    /// -> Firehose -> `gateway-ingest` -> S3 hop buffers up to
+    /// `firehose_buffer_interval_s` (60 s during HIL runs).
     pub async fn wait_for_telemetry(
         &self,
         start_ms: i64,
@@ -298,33 +411,144 @@ impl Cloud {
             if batches.len() >= minimum {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
         batches
     }
 }
 
-/// Decodes a CloudWatch Logs event produced by `gateway_opcua_telemetry_to_logs`.
-///
-/// Accepts the base64+gzip envelope `{"gz":"...","thing":"...","ts":...}` as
-/// well as legacy uncompressed JSON batches.
-pub fn decode_log_event(message: &str) -> Option<Value> {
-    let val: Value = serde_json::from_str(message).ok()?;
-    let Some(gz_b64) = val.get("gz").and_then(Value::as_str) else {
-        return Some(val);
+/// Computes the Hive-partition `StartAfter` cursor key for `start_ms` in UTC:
+/// `telemetry/dt=YYYY-MM-DD/hr=HH/`.
+pub fn start_after_key(start_ms: i64) -> String {
+    let ts = DateTime::from_timestamp_millis(start_ms.max(0)).unwrap_or(DateTime::UNIX_EPOCH);
+    format!(
+        "{TELEMETRY_PREFIX}dt={}/hr={:02}/",
+        ts.format("%Y-%m-%d"),
+        ts.hour()
+    )
+}
+
+/// Parses a Firehose S3 object (gzipped or plain NDJSON of [`EnrichedRow`]),
+/// keeping only rows where `row.thing == thing && row.rx_ts_ms >= start_ms`.
+pub fn parse_s3_ndjson_rows(
+    thing: &str,
+    start_ms: i64,
+    object_bytes: &[u8],
+    is_gzip: bool,
+) -> Result<Vec<EnrichedRow>> {
+    let has_gzip_magic =
+        object_bytes.len() >= 2 && object_bytes[0] == 0x1f && object_bytes[1] == 0x8b;
+    let raw = if is_gzip || has_gzip_magic {
+        decompress_gzip(object_bytes, MAX_OBJECT_DECOMPRESSED_BYTES)
+            .map_err(|e| anyhow!("gunzip S3 telemetry object: {e}"))?
+    } else {
+        object_bytes.to_vec()
     };
-    let gz_bytes = base64_decode(gz_b64)?;
-    let raw = decompress_gzip(&gz_bytes, 128 * 1024).ok()?;
-    let mut decoded: Value = serde_json::from_slice(&raw).ok()?;
-    if let Value::Object(ref mut obj) = decoded {
-        if let Some(thing) = val.get("thing") {
-            obj.insert("thing".to_string(), thing.clone());
+
+    let text = std::str::from_utf8(&raw).context("S3 telemetry object is not UTF-8")?;
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        if let Some(ts) = val.get("ts") {
-            obj.insert("ts".to_string(), ts.clone());
+        let row: EnrichedRow = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("skipping malformed telemetry NDJSON row: {e}");
+                continue;
+            }
+        };
+        if row.thing != thing || row.rx_ts_ms < start_ms {
+            continue;
+        }
+        if let Some(uuid) = row.tag_uuid.as_deref().filter(|s| !s.is_empty()) {
+            if !is_uuid_v7(uuid) {
+                log::warn!(
+                    "telemetry row alias={} carries non-UUIDv7 tag_uuid={uuid:?}",
+                    row.alias
+                );
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Re-groups enriched NDJSON rows into chronological batch objects matching
+/// the `[alias_u32, dt_ms, value(, status)]` wire convention.
+pub fn group_enriched_rows_into_batches(rows: Vec<EnrichedRow>) -> Vec<Value> {
+    let mut by_batch: BTreeMap<(i64, i64, u32, String), Vec<EnrichedRow>> = BTreeMap::new();
+    for row in rows {
+        by_batch
+            .entry((row.rx_ts_ms, row.batch_ts_ms, row.cfg_v, row.thing.clone()))
+            .or_default()
+            .push(row);
+    }
+
+    by_batch
+        .into_iter()
+        .map(|((rx_ts_ms, batch_ts_ms, cfg_v, thing), batch_rows)| {
+            let mut tuples = Vec::with_capacity(batch_rows.len());
+            let mut tag_uuids = serde_json::Map::new();
+            for row in batch_rows {
+                let dt_ms = row.ts_ms - row.batch_ts_ms;
+                let tuple = if row.status == 0 {
+                    json!([row.alias, dt_ms, row.value])
+                } else {
+                    json!([row.alias, dt_ms, row.value, row.status])
+                };
+                tuples.push(tuple);
+                if let Some(uuid) = row.tag_uuid.filter(|s| !s.is_empty()) {
+                    tag_uuids.insert(row.alias.to_string(), Value::String(uuid));
+                }
+            }
+            let mut obj = json!({
+                "t": batch_ts_ms,
+                "v": cfg_v,
+                "thing": thing,
+                "ts": rx_ts_ms,
+                "d": tuples,
+            });
+            if !tag_uuids.is_empty() {
+                obj["tag_uuids"] = Value::Object(tag_uuids);
+            }
+            obj
+        })
+        .collect()
+}
+
+/// Checks RFC 9562 UUIDv7 canonical hyphenated form (`xxxxxxxx-xxxx-7xxx-[89ab]xxx-xxxxxxxxxxxx`).
+pub fn is_uuid_v7(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        match idx {
+            8 | 13 | 18 | 23 => {
+                if b != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if b != b'7' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(b, b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
+                    return false;
+                }
+            }
+            _ => {
+                if !b.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
         }
     }
-    Some(decoded)
+    true
 }
 
 /// Highest config version a shadow document knows of, desired or reported.
@@ -411,44 +635,53 @@ mod tests {
     }
 
     #[test]
-    fn decode_log_event_handles_base64_gzip_and_legacy_json() {
-        use gateway_core::batcher::{Batch, Sample};
-        use gateway_core::codec::base64_encode;
-        use gateway_core::value::TagValue;
+    fn start_after_key_formats_utc_hive_hour_partition() {
+        // 2026-12-29T07:45:12.345Z
+        let ts_ms = 1_798_530_312_345i64;
+        assert_eq!(start_after_key(ts_ms), "telemetry/dt=2026-12-29/hr=07/");
+    }
 
-        let batch = Batch {
-            t: 1_753_660_800_000,
-            v: 5,
-            d: vec![Sample {
-                id: 1,
-                ts_ms: 1_753_660_800_025,
-                value: TagValue::F64(42.5),
-                status: 0,
-                cfg_v: 5,
-            }],
-        };
-        let (gz, _) = batch.encode_gzip().unwrap();
-        let envelope = json!({
-            "gz": base64_encode(&gz),
-            "thing": "gw-1",
-            "ts": 1_753_660_801_000i64,
-        })
-        .to_string();
-        let decoded = decode_log_event(&envelope).unwrap();
-        assert_eq!(decoded["t"], 1_753_660_800_000i64);
-        assert_eq!(decoded["v"], 5);
-        assert_eq!(decoded["d"][0][0], 1);
-        assert_eq!(decoded["d"][0][1], 25);
-        assert_eq!(decoded["d"][0][2], 42.5);
-        assert_eq!(decoded["thing"], "gw-1");
-        assert_eq!(decoded["ts"], 1_753_660_801_000i64);
+    #[test]
+    fn parse_and_group_s3_gzip_ndjson_filters_thing_and_rx_ts() {
+        use std::io::Write;
 
-        let legacy = r#"{"t":1,"v":2,"d":[[1,0,true]],"thing":"gw-1","ts":2}"#;
-        let legacy_decoded = decode_log_event(legacy).unwrap();
-        assert_eq!(legacy_decoded["v"], 2);
-        assert_eq!(legacy_decoded["d"][0][2], true);
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
 
-        let bad_b64 = r#"{"gz":"not-valid-base64*","thing":"gw-1","ts":2}"#;
-        assert!(decode_log_event(bad_b64).is_none());
+        let t0 = 1_753_660_801_000i64;
+        let uuid1 = "01950a2c-7e40-7000-8000-000000000001";
+        let uuid2 = "01950a2c-7e40-7000-8000-000000000002";
+        let ndjson = format!(
+            "{}\n{}\n{}\n{}\n",
+            // Older than t0 -> excluded
+            json!({"tenant_id":"default","thing":"gw-1","tag_uuid":uuid1,"alias":1,"cfg_v":5,"batch_ts_ms":1_753_660_700_000i64,"ts_ms":1_753_660_700_010i64,"rx_ts_ms":t0 - 1,"value":1.0,"status":0}),
+            // Different thing -> excluded
+            json!({"tenant_id":"default","thing":"other-gw","tag_uuid":uuid1,"alias":1,"cfg_v":5,"batch_ts_ms":1_753_660_800_000i64,"ts_ms":1_753_660_800_010i64,"rx_ts_ms":t0 + 100,"value":99.0,"status":0}),
+            // Good sample -> 3-element tuple
+            json!({"tenant_id":"default","thing":"gw-1","tag_uuid":uuid1,"alias":1,"cfg_v":5,"batch_ts_ms":1_753_660_800_000i64,"ts_ms":1_753_660_800_025i64,"rx_ts_ms":t0,"value":42.5,"status":0}),
+            // Bad status sample in same batch -> 4-element tuple
+            json!({"tenant_id":"default","thing":"gw-1","tag_uuid":uuid2,"alias":2,"cfg_v":5,"batch_ts_ms":1_753_660_800_000i64,"ts_ms":1_753_660_800_050i64,"rx_ts_ms":t0,"value":null,"status":2150891520u32}),
+        );
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(ndjson.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        let rows = parse_s3_ndjson_rows("gw-1", t0, &gz, true).unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let batches = group_enriched_rows_into_batches(rows);
+        assert_eq!(batches.len(), 1);
+        let b = &batches[0];
+        assert_eq!(b["t"], 1_753_660_800_000i64);
+        assert_eq!(b["v"], 5);
+        assert_eq!(b["thing"], "gw-1");
+        assert_eq!(b["ts"], t0);
+        assert_eq!(b["d"][0], json!([1, 25, 42.5]));
+        assert_eq!(b["d"][1], json!([2, 50, null, 2150891520u32]));
+        assert_eq!(b["tag_uuids"]["1"], uuid1);
+        assert_eq!(b["tag_uuids"]["2"], uuid2);
+
+        assert!(is_uuid_v7(uuid1));
+        assert!(!is_uuid_v7("01950a2c-7e40-4000-8000-000000000001")); // v4, not v7
+        assert!(!is_uuid_v7("not-a-uuid"));
     }
 }

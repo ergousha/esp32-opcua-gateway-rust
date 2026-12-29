@@ -3,7 +3,9 @@
 //! Drives a real device against the Rust OPC UA test server (in this process)
 //! and a real AWS IoT account, and asserts on the three things observable from
 //! outside the firmware: the `opcua` shadow's `reported` block, the telemetry
-//! that reaches CloudWatch via the `dt/+/opcua` rule, and the serial log.
+//! that reaches S3 (`gateway-telemetry-<account>`) via the production
+//! `gateway_opcua_telemetry_ingest` -> Firehose -> `gateway-ingest` pipeline,
+//! and the serial log.
 //!
 //! Most of what this checks is also covered without hardware by
 //! `cargo test -p gateway-opcua`, which runs the same client against the same
@@ -68,6 +70,7 @@ usage: gateway-hil --thing NAME --server-host LAN-IP [options]
   --phases A,B,...      subset of phases to run
   --region REGION       AWS region                                (default eu-central-1)
   --iot-endpoint HOST   IoT data endpoint                         (default: cfg.toml's iot_endpoint)
+  --telemetry-bucket B  S3 bucket holding ingested telemetry      (default: gateway-telemetry-<account>)
   --artifacts DIR       where logs and the summary go             (default gateway-hil/artifacts)
   --cleanup             clear the retained tag bundles this run published, except
                         the ones the restored configuration points at
@@ -94,6 +97,7 @@ struct Args {
     offline: bool,
     region: String,
     iot_endpoint: Option<String>,
+    telemetry_bucket: Option<String>,
     artifacts: PathBuf,
     cleanup: bool,
     keep_test_config: bool,
@@ -125,6 +129,7 @@ fn parse_args() -> Result<Args> {
         offline: false,
         region: DEFAULT_REGION.into(),
         iot_endpoint: None,
+        telemetry_bucket: None,
         artifacts: default_artifacts(),
         cleanup: false,
         keep_test_config: false,
@@ -145,6 +150,7 @@ fn parse_args() -> Result<Args> {
             "--offline" => args.offline = true,
             "--region" => args.region = value()?,
             "--iot-endpoint" => args.iot_endpoint = Some(value()?),
+            "--telemetry-bucket" => args.telemetry_bucket = Some(value()?),
             "--artifacts" => args.artifacts = value()?.into(),
             "--cleanup" => args.cleanup = true,
             "--keep-test-config" => args.keep_test_config = true,
@@ -306,7 +312,17 @@ async fn run() -> Result<bool> {
         device::flash(port, &args.elf, &repo).await?;
     }
 
-    let mut cloud = Cloud::new(&args.thing, &args.region, &iot_endpoint(&args, &repo)?).await?;
+    let mut cloud = Cloud::new(
+        &args.thing,
+        &args.region,
+        &iot_endpoint(&args, &repo)?,
+        args.telemetry_bucket.as_deref(),
+    )
+    .await?;
+    info(format!(
+        "observing telemetry from s3://{}/telemetry/",
+        cloud.telemetry_bucket()
+    ));
     // Telemetry is opt-in on the platform; the run reads the batches back.
     // The restore at the end switches it off again.
     cloud.set_platform_telemetry(true).await?;
@@ -474,7 +490,13 @@ async fn restore_pending(args: &Args, repo: &Path, pending: &Path) -> Result<boo
     if args.keep_test_config {
         info("--keep-test-config does nothing here: the run that saved the snapshot decided");
     }
-    let mut cloud = Cloud::new(&args.thing, &args.region, &iot_endpoint(args, repo)?).await?;
+    let mut cloud = Cloud::new(
+        &args.thing,
+        &args.region,
+        &iot_endpoint(args, repo)?,
+        args.telemetry_bucket.as_deref(),
+    )
+    .await?;
     catch_interrupts("stops waiting for the device");
 
     let restored = restore::finish(

@@ -18,18 +18,19 @@ on-device scenario — not a green run at any cost.
   running anything.
 - The runner is the Rust crate `gateway-hil`. It starts an OPC UA test server
   inside its own process, configures the device through AWS IoT (shadow +
-  retained tag bundle), and asserts on the device's shadow, on telemetry in
-  CloudWatch, and on the device's serial log. Eleven phases: `bootloader`,
-  `preflight`, `provision`, `telemetry`, `reconfig`, `ns_uri`, `reject_security`,
+  retained tag bundle), and asserts on the device's shadow, on enriched
+  `.ndjson.gz` telemetry delivered to S3 (`gateway-telemetry-<account>`), and
+  on the device's serial log. Eleven phases: `bootloader`, `preflight`,
+  `provision`, `telemetry`, `reconfig`, `ns_uri`, `reject_security`,
   `reject_digest`, `server_down`, `disable`, `reboot`.
-- Telemetry reaches CloudWatch only while the `gateway_opcua_telemetry_to_logs`
-  rule is enabled. It is off by default; the owner turns it on for a HIL run
-  with `terraform apply -var debug_telemetry_logs=true` in this repository's
-  `cloud/` (and off again afterwards). With it off, `telemetry` and `reconfig` fail and
-  `disable` passes without proving anything. The device itself publishes only
-  while its `platform` shadow has `desired.telemetry.enabled = true`;
-  `gateway-hil` switches that on at the start of a run and off again after
-  the restore.
+- Telemetry flows through `gateway_opcua_telemetry_ingest` (Basic Ingest) ->
+  Firehose (`gateway-telemetry`) -> `gateway-ingest` Lambda -> private S3
+  `gateway-telemetry-<account>`. The rule stays enabled at \$0.00 idle cost
+  while `platform` shadow `desired.telemetry.enabled = false`; `gateway-hil`
+  switches it on at the start of a run and off again after the restore. Before
+  a HIL run, temporarily lower Firehose buffering to 60 s (`terraform
+  -chdir=cloud apply -var firehose_buffer_interval_s=60`), and restore the
+  300 s production default afterwards.
 - The device: thing `28848553144F`, on WiFi at `192.168.50.75`
   (subnet `192.168.50.0/24`). It already runs the current firmware, including
   the stack-overflow fix in `gateway_opcua::session::open`, so do **not**
