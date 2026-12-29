@@ -85,9 +85,10 @@ pub(crate) async fn run(
                 set_state(&shared, DriverState::Running);
 
                 let max_silence_ms = config.settings.telemetry.max_silence_s as i64 * 1_000;
+                let poll_period_ms = (max_silence_ms / 4).clamp(250, 60_000);
                 let mut checkpoint_ticker = (max_silence_ms > 0).then(|| {
-                    let period_ms = (max_silence_ms / 4).clamp(250, 60_000) as u64;
-                    let mut interval = tokio::time::interval(Duration::from_millis(period_ms));
+                    let mut interval =
+                        tokio::time::interval(Duration::from_millis(poll_period_ms as u64));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     interval
                 });
@@ -124,7 +125,7 @@ pub(crate) async fn run(
                                 None => std::future::pending::<()>().await,
                             }
                         } => {
-                            emit_checkpoints(&shared, &session, max_silence_ms, &clock);
+                            emit_checkpoints(&shared, &session, max_silence_ms, poll_period_ms, &clock);
                         }
                     }
                 }
@@ -197,6 +198,11 @@ struct Session {
 }
 
 struct LastObservation {
+    /// Original server source timestamp of the observation.
+    source_ts_ms: i64,
+    /// Local gateway clock reading when the observation arrived.
+    received_ms: i64,
+    /// Local gateway clock reading when the tag was last emitted (live or checkpoint).
     last_emitted_ms: i64,
     value: TagValue,
     status: u32,
@@ -296,6 +302,7 @@ fn make_sink(
             );
             return;
         };
+        let obs_source_ts_ms = raw.ts_ms;
         let obs_value = raw.value.clone();
         let obs_status = raw.status;
         shared.with_queue(|q| {
@@ -307,12 +314,15 @@ fn make_sink(
                 cfg_v,
             })
         });
+        let now = (clock)();
         // Lock `checkpoints` only after releasing `shared.queue`.
         let mut map = checkpoints.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(
             id,
             LastObservation {
-                last_emitted_ms: (clock)(),
+                source_ts_ms: obs_source_ts_ms,
+                received_ms: now,
+                last_emitted_ms: now,
                 value: obs_value,
                 status: obs_status,
             },
@@ -320,7 +330,49 @@ fn make_sink(
     })
 }
 
-fn emit_checkpoints(shared: &Arc<Shared>, session: &Session, max_silence_ms: i64, clock: &Clock) {
+const HOUR_MS: i64 = 3_600_000;
+const HOUR_BOUNDARY_DELAY_MS: i64 = 300_000;
+
+/// Returns true when a steady tag should emit a checkpoint sample.
+///
+/// Fires one poll period early (`max_silence_ms - poll_period_ms`) so the gap
+/// between emissions never drifts past `max_silence_ms`. When configured for
+/// hourly or longer silence intervals, also fires shortly after crossing a UTC
+/// hour boundary (once 5 minutes into the new hour) so every hourly S3
+/// partition receives at least one observation per active tag.
+fn is_checkpoint_due(
+    last_emitted_ms: i64,
+    now_ms: i64,
+    max_silence_ms: i64,
+    poll_period_ms: i64,
+) -> bool {
+    let due_after_ms = max_silence_ms.saturating_sub(poll_period_ms).max(1);
+    if now_ms.saturating_sub(last_emitted_ms) >= due_after_ms {
+        return true;
+    }
+    if max_silence_ms >= HOUR_MS && now_ms > last_emitted_ms {
+        let prev_hour = last_emitted_ms.div_euclid(HOUR_MS);
+        let curr_hour = now_ms.div_euclid(HOUR_MS);
+        if curr_hour > prev_hour && now_ms.rem_euclid(HOUR_MS) >= HOUR_BOUNDARY_DELAY_MS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Projects a checkpoint timestamp onto the server's clock to preserve
+/// ordering even when the PLC and gateway clocks differ.
+fn checkpoint_source_ts_ms(source_ts_ms: i64, received_ms: i64, now_ms: i64) -> i64 {
+    source_ts_ms.saturating_add(now_ms.saturating_sub(received_ms))
+}
+
+fn emit_checkpoints(
+    shared: &Arc<Shared>,
+    session: &Session,
+    max_silence_ms: i64,
+    poll_period_ms: i64,
+    clock: &Clock,
+) {
     if !session.synced.live.load(Ordering::SeqCst) || !session.connection.is_alive() {
         return;
     }
@@ -333,11 +385,12 @@ fn emit_checkpoints(shared: &Arc<Shared>, session: &Session, max_silence_ms: i64
             .unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (&id, obs) in map.iter_mut() {
-            if now.saturating_sub(obs.last_emitted_ms) >= max_silence_ms {
+            if is_checkpoint_due(obs.last_emitted_ms, now, max_silence_ms, poll_period_ms) {
                 obs.last_emitted_ms = now;
+                let ts_ms = checkpoint_source_ts_ms(obs.source_ts_ms, obs.received_ms, now);
                 out.push(Sample {
                     id,
-                    ts_ms: now,
+                    ts_ms,
                     value: obs.value.clone(),
                     status: obs.status,
                     cfg_v: session.cfg_version,
@@ -593,4 +646,71 @@ fn renumber(tags: &[TagSpec], from: u16, to: u16) -> Vec<TagSpec> {
             ..t.clone()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_stays_on_source_clock_when_plc_lags_gateway() {
+        // PLC is 10 minutes behind gateway clock.
+        let plc_initial = 1_000_000;
+        let gw_received = plc_initial + 600_000;
+        let gw_checkpoint = gw_received + 300_000;
+        let checkpoint_ts = checkpoint_source_ts_ms(plc_initial, gw_received, gw_checkpoint);
+        let plc_next_real_change = plc_initial + 360_000;
+
+        assert_eq!(checkpoint_ts, plc_initial + 300_000);
+        assert!(
+            checkpoint_ts < plc_next_real_change,
+            "checkpoint must stay ordered before subsequent PLC write"
+        );
+    }
+
+    #[test]
+    fn checkpoint_fires_one_poll_early_and_guarantees_hourly_coverage() {
+        let max_silence_ms = HOUR_MS;
+        let poll_period_ms = 60_000;
+
+        // 3,539 s is not yet due; 3,540 s (one poll early) is due.
+        let t0 = 10 * HOUR_MS + 10_000;
+        assert!(!is_checkpoint_due(
+            t0,
+            t0 + 3_539_000,
+            max_silence_ms,
+            poll_period_ms
+        ));
+        assert!(is_checkpoint_due(
+            t0,
+            t0 + 3_540_000,
+            max_silence_ms,
+            poll_period_ms
+        ));
+
+        // Emitted at 10:59:30 -> silent into hour 11 -> fires at 11:05:00, not 11:04:59,
+        // and does not re-fire at 11:06:00.
+        let last_10 = 10 * HOUR_MS + 59 * 60_000 + 30_000;
+        let at_1104 = 11 * HOUR_MS + 4 * 60_000 + 59_000;
+        let at_1105 = 11 * HOUR_MS + 5 * 60_000;
+        let at_1106 = 11 * HOUR_MS + 6 * 60_000;
+        assert!(!is_checkpoint_due(
+            last_10,
+            at_1104,
+            max_silence_ms,
+            poll_period_ms
+        ));
+        assert!(is_checkpoint_due(
+            last_10,
+            at_1105,
+            max_silence_ms,
+            poll_period_ms
+        ));
+        assert!(!is_checkpoint_due(
+            at_1105,
+            at_1106,
+            max_silence_ms,
+            poll_period_ms
+        ));
+    }
 }

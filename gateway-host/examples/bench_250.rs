@@ -169,8 +169,10 @@ struct BenchResult {
     live_pending_batches: usize,
     batches_published: u64,
     batches_per_min: f64,
+    batches_generated_per_min: f64,
     avg_samples_per_batch: f64,
     batches_dropped: u64,
+    samples_dropped: u64,
     avg_wire_bytes: f64,
     max_wire_bytes: usize,
     avg_raw_bytes: f64,
@@ -360,8 +362,11 @@ async fn run_profile(server: &TestServer, spec: BenchSpec, duration_s: u64) -> R
         live_pending_batches,
         batches_published,
         batches_per_min: live_batches as f64 * 60.0 / duration_s.max(1) as f64,
+        batches_generated_per_min: (live_batches + live_pending_batches as u64) as f64 * 60.0
+            / duration_s.max(1) as f64,
         avg_samples_per_batch,
         batches_dropped: publisher.dropped_batches(),
+        samples_dropped: publisher.dropped_samples(),
         avg_wire_bytes,
         max_wire_bytes,
         avg_raw_bytes,
@@ -394,13 +399,15 @@ fn print_result(r: &BenchResult) {
         r.samples_ingested, r.samples_per_sec, r.queue_dropped, r.queue_coalesced
     );
     println!(
-        "  live_batches={} ({:.1}/min) live_pending={} total_batches={} avg_samples/batch={:.1} dropped={} limiter_refused={}",
+        "  live_batches={} ({:.1}/min pub, {:.2}/min gen) live_pending={} total_batches={} avg_samples/batch={:.1} dropped_batches={} dropped_samples={} limiter_refused={}",
         r.live_batches,
         r.batches_per_min,
+        r.batches_generated_per_min,
         r.live_pending_batches,
         r.batches_published,
         r.avg_samples_per_batch,
         r.batches_dropped,
+        r.samples_dropped,
         r.limiter_refused
     );
     println!(

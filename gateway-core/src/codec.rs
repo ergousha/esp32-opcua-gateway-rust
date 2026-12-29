@@ -46,6 +46,56 @@ pub fn is_base64(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
 
+/// Decodes standard RFC 4648 base64 with `=` padding.
+///
+/// Returns `None` on invalid length, characters, or padding.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn sextet(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    if input.is_empty() {
+        return Some(Vec::new());
+    }
+    if !is_base64(input) {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = sextet(chunk[0])?;
+        let b = sextet(chunk[1])?;
+        let c = if chunk[2] == b'=' {
+            None
+        } else {
+            Some(sextet(chunk[2])?)
+        };
+        let d = if chunk[3] == b'=' {
+            None
+        } else {
+            Some(sextet(chunk[3])?)
+        };
+        if c.is_none() && d.is_some() {
+            return None;
+        }
+        let n = (a << 18) | (b << 12) | (c.unwrap_or(0) << 6) | d.unwrap_or(0);
+        out.push((n >> 16) as u8);
+        if c.is_some() {
+            out.push((n >> 8) as u8);
+        }
+        if d.is_some() {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Lowercase hex.
 pub fn hex_encode(input: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -101,6 +151,25 @@ mod tests {
         assert!(!is_base64("Zg="));
         assert!(!is_base64("Zg===="));
         assert!(!is_base64("Zm9v*mFy"));
+    }
+
+    #[test]
+    fn base64_decode_matches_rfc4648_vectors() {
+        for (raw, enc) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xfb, 0xff, 0xfe], "+//+"),
+        ] {
+            assert_eq!(base64_decode(enc).as_deref(), Some(raw), "{enc}");
+        }
+        assert_eq!(base64_decode("Zg="), None);
+        assert_eq!(base64_decode("Zg=A"), None);
+        assert_eq!(base64_decode("Zm9v*mFy"), None);
     }
 
     #[test]

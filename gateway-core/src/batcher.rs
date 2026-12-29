@@ -53,6 +53,16 @@ pub struct EncodedBatch {
     pub cfg_v: u32,
 }
 
+/// Outcome of encoding a [`Batch`] into wire-bounded gzip chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedBatchSet {
+    /// Compressed chunks, each guaranteed `<= max_wire_bytes`.
+    pub chunks: Vec<EncodedBatch>,
+    /// Individual samples skipped because even alone they compressed above
+    /// `max_wire_bytes`.
+    pub skipped_samples: usize,
+}
+
 /// Failure encoding a [`Batch`] to `json+gzip`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchEncodeError {
@@ -60,13 +70,6 @@ pub enum BatchEncodeError {
     Serialize(String),
     /// Gzip compression failed.
     Compress(String),
-    /// Even a single sample compressed above the wire limit.
-    SingleSampleTooLarge {
-        /// Compressed byte size of the single-sample batch.
-        encoded_bytes: usize,
-        /// Allowed wire limit in bytes.
-        max_bytes: usize,
-    },
 }
 
 impl fmt::Display for BatchEncodeError {
@@ -74,13 +77,6 @@ impl fmt::Display for BatchEncodeError {
         match self {
             BatchEncodeError::Serialize(e) => write!(f, "serializing telemetry batch: {e}"),
             BatchEncodeError::Compress(e) => write!(f, "compressing telemetry batch: {e}"),
-            BatchEncodeError::SingleSampleTooLarge {
-                encoded_bytes,
-                max_bytes,
-            } => write!(
-                f,
-                "single sample compressed to {encoded_bytes} B, limit is {max_bytes} B"
-            ),
         }
     }
 }
@@ -282,7 +278,7 @@ fn encode_slice_gzip(
     let raw = serde_json::to_vec(&BatchRef { t, v, d: rows })
         .map_err(|e| BatchEncodeError::Serialize(e.to_string()))?;
     let raw_bytes = raw.len();
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder
         .write_all(&raw)
         .map_err(|e| BatchEncodeError::Compress(e.to_string()))?;
@@ -294,7 +290,7 @@ fn encode_slice_gzip(
 
 impl Batch {
     /// Serialises this batch as delta-encoded JSON and compresses it with RFC
-    /// 1952 gzip (fast level 1). Returns `(gzip_bytes, raw_json_bytes)`.
+    /// 1952 gzip (default level 6). Returns `(gzip_bytes, raw_json_bytes)`.
     pub fn encode_gzip(&self) -> Result<(Vec<u8>, usize), BatchEncodeError> {
         encode_slice_gzip(self.t, self.v, &self.d)
     }
@@ -303,15 +299,22 @@ impl Batch {
     /// guaranteed `<= max_wire_bytes`.
     ///
     /// Splitting preserves `batch.t`, `batch.v`, and sample order so relative
-    /// `dt_ms = sample.ts_ms - batch.t` timestamps remain exact.
+    /// `dt_ms = sample.ts_ms - batch.t` timestamps remain exact. If an
+    /// individual sample still exceeds `max_wire_bytes` even on its own, only
+    /// that row is skipped (counted in [`EncodedBatchSet::skipped_samples`])
+    /// and the remaining samples are encoded normally.
     pub fn encode_gzip_chunks(
         &self,
         max_wire_bytes: usize,
-    ) -> Result<Vec<EncodedBatch>, BatchEncodeError> {
+    ) -> Result<EncodedBatchSet, BatchEncodeError> {
         if self.d.is_empty() {
-            return Ok(Vec::new());
+            return Ok(EncodedBatchSet {
+                chunks: Vec::new(),
+                skipped_samples: 0,
+            });
         }
         let mut out = Vec::new();
+        let mut skipped_samples = 0usize;
         let mut stack = vec![(0usize, self.d.len())];
         while let Some((start, end)) = stack.pop() {
             let slice = &self.d[start..end];
@@ -324,10 +327,13 @@ impl Batch {
                     cfg_v: self.v,
                 });
             } else if slice.len() == 1 {
-                return Err(BatchEncodeError::SingleSampleTooLarge {
-                    encoded_bytes: gzip.len(),
-                    max_bytes: max_wire_bytes,
-                });
+                skipped_samples += 1;
+                log::warn!(
+                    "skipping oversized sample id={}: compressed to {} B, limit is {} B",
+                    slice[0].id,
+                    gzip.len(),
+                    max_wire_bytes
+                );
             } else {
                 let mid = start + slice.len() / 2;
                 // Push right half first so left half is processed/emitted first.
@@ -335,7 +341,10 @@ impl Batch {
                 stack.push((start, mid));
             }
         }
-        Ok(out)
+        Ok(EncodedBatchSet {
+            chunks: out,
+            skipped_samples,
+        })
     }
 }
 
@@ -364,6 +373,7 @@ pub struct Batcher {
     cfg_version: u32,
     buf: Vec<Sample>,
     bytes: usize,
+    last_flushed_estimate: usize,
     oldest_ms: Option<i64>,
 }
 
@@ -373,9 +383,9 @@ const ENVELOPE_BYTES: usize = 40;
 impl Batcher {
     /// Creates a batcher from validated telemetry settings.
     ///
-    /// The uncompressed JSON staging cap is sized at
-    /// [`RAW_STAGING_MULTIPLIER`]× `batch_max_bytes` so delta-encoded rows fill
-    /// a gzipped wire batch efficiently; final wire enforcement happens in
+    /// The uncompressed JSON staging cap starts at [`RAW_STAGING_MULTIPLIER`]×
+    /// `batch_max_bytes` and can be tuned dynamically via
+    /// [`Self::set_staging_bytes`]; final wire enforcement happens in
     /// [`Batch::encode_gzip_chunks`].
     pub fn new(settings: &TelemetrySettings) -> Self {
         Self {
@@ -388,8 +398,25 @@ impl Batcher {
             cfg_version: 0,
             buf: Vec::new(),
             bytes: ENVELOPE_BYTES,
+            last_flushed_estimate: 0,
             oldest_ms: None,
         }
+    }
+
+    /// Current uncompressed staging cap in bytes.
+    pub fn staging_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Updates the uncompressed staging cap (clamped to a safe minimum).
+    pub fn set_staging_bytes(&mut self, bytes: usize) {
+        self.max_bytes = bytes.max(ENVELOPE_BYTES + 64);
+    }
+
+    /// Estimated staging byte size accumulated in the most recently flushed
+    /// batch (before reset).
+    pub fn last_flushed_estimate(&self) -> usize {
+        self.last_flushed_estimate
     }
 
     /// Number of buffered samples.
@@ -455,6 +482,7 @@ impl Batcher {
         if self.buf.is_empty() {
             return None;
         }
+        self.last_flushed_estimate = self.bytes;
         self.bytes = ENVELOPE_BYTES;
         self.oldest_ms = None;
         Some(Batch {
@@ -606,8 +634,9 @@ mod tests {
             if let Some((batch, why)) = b.push(sample(i, 0), 1_753_660_800_000) {
                 assert_eq!(why, FlushReason::Bytes);
                 flushes += 1;
-                let chunks = batch.encode_gzip_chunks(budget).unwrap();
-                for chunk in chunks {
+                let encoded = batch.encode_gzip_chunks(budget).unwrap();
+                assert_eq!(encoded.skipped_samples, 0);
+                for chunk in encoded.chunks {
                     assert!(
                         chunk.gzip.len() <= budget,
                         "gzipped chunk {} B > {budget} B",
@@ -688,10 +717,17 @@ mod tests {
             v: 1,
             d: samples,
         };
-        let chunks = batch.encode_gzip_chunks(DEFAULT_BATCH_MAX_BYTES).unwrap();
-        assert_eq!(chunks.len(), 1, "expected 600 rows in one 3,700 B batch");
-        assert!(chunks[0].gzip.len() <= DEFAULT_BATCH_MAX_BYTES);
-        assert!(firehose_record_bytes(chunks[0].gzip.len(), 16) < FIREHOSE_BILLING_UNIT_BYTES);
+        let encoded = batch.encode_gzip_chunks(DEFAULT_BATCH_MAX_BYTES).unwrap();
+        assert_eq!(encoded.skipped_samples, 0);
+        assert_eq!(
+            encoded.chunks.len(),
+            1,
+            "expected 600 rows in one 3,700 B batch"
+        );
+        assert!(encoded.chunks[0].gzip.len() <= DEFAULT_BATCH_MAX_BYTES);
+        assert!(
+            firehose_record_bytes(encoded.chunks[0].gzip.len(), 16) < FIREHOSE_BILLING_UNIT_BYTES
+        );
     }
 
     #[test]
@@ -723,10 +759,14 @@ mod tests {
             d: samples.clone(),
         };
         let limit = 400;
-        let chunks = batch.encode_gzip_chunks(limit).unwrap();
-        assert!(chunks.len() >= 2, "expected split into multiple chunks");
+        let encoded = batch.encode_gzip_chunks(limit).unwrap();
+        assert_eq!(encoded.skipped_samples, 0);
+        assert!(
+            encoded.chunks.len() >= 2,
+            "expected split into multiple chunks"
+        );
         let mut seen_ids = Vec::new();
-        for chunk in chunks {
+        for chunk in encoded.chunks {
             assert!(chunk.gzip.len() <= limit);
             assert_eq!(&chunk.gzip[..2], &[0x1f, 0x8b]);
             let decoded: serde_json::Value =
@@ -741,16 +781,87 @@ mod tests {
     }
 
     #[test]
-    fn single_sample_larger_than_limit_is_rejected() {
+    fn single_oversized_row_is_skipped_without_dropping_neighbors() {
+        let base = 1_753_660_800_000;
+        let mut seed: u64 = 0xfeed_face_cafe_babe;
+        let big: Vec<u8> = (0..4_096)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+
+        let mut rows: Vec<Sample> = (1..=100u32)
+            .map(|id| Sample {
+                id,
+                ts_ms: base + id as i64,
+                value: TagValue::F64(20.0 + id as f64 * 0.1),
+                status: 0,
+                cfg_v: 1,
+            })
+            .collect();
+        rows.push(Sample {
+            id: 999,
+            ts_ms: base + 101,
+            value: TagValue::Bytes(big),
+            status: 0,
+            cfg_v: 1,
+        });
+        rows.extend((101..=200u32).map(|id| Sample {
+            id,
+            ts_ms: base + id as i64 + 1,
+            value: TagValue::F64(30.0 + id as f64 * 0.1),
+            status: 0,
+            cfg_v: 1,
+        }));
+
         let batch = Batch {
-            t: 1_000,
+            t: base,
             v: 1,
-            d: vec![sample(1, 0)],
+            d: rows,
         };
-        assert!(matches!(
-            batch.encode_gzip_chunks(20),
-            Err(BatchEncodeError::SingleSampleTooLarge { .. })
-        ));
+        let encoded = batch.encode_gzip_chunks(DEFAULT_BATCH_MAX_BYTES).unwrap();
+        assert_eq!(encoded.skipped_samples, 1);
+        let mut seen = Vec::new();
+        for chunk in encoded.chunks {
+            assert!(chunk.gzip.len() <= DEFAULT_BATCH_MAX_BYTES);
+            let decoded: serde_json::Value =
+                serde_json::from_slice(&decompress_gzip(&chunk.gzip, 64 * 1024).unwrap()).unwrap();
+            for row in decoded["d"].as_array().unwrap() {
+                seen.push(row[0].as_u64().unwrap() as u32);
+            }
+        }
+        assert_eq!(seen, (1..=200u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn gzip_encoding_fits_on_a_small_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(32 * 1024)
+            .spawn(|| {
+                let base = 1_753_660_800_000;
+                let batch = Batch {
+                    t: base,
+                    v: 1,
+                    d: (1..=100u32)
+                        .map(|id| Sample {
+                            id,
+                            ts_ms: base + id as i64,
+                            value: TagValue::F64(21.5 + id as f64 * 0.01),
+                            status: 0,
+                            cfg_v: 1,
+                        })
+                        .collect(),
+                };
+                let encoded = batch.encode_gzip_chunks(DEFAULT_BATCH_MAX_BYTES).unwrap();
+                assert_eq!(encoded.skipped_samples, 0);
+                assert_eq!(encoded.chunks.len(), 1);
+                let _ = decompress_gzip(&encoded.chunks[0].gzip, 64 * 1024).unwrap();
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 
     #[test]

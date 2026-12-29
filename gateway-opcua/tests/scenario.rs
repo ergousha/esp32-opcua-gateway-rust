@@ -718,9 +718,6 @@ async fn browse_discovers_all_present_catalogue_tags() {
 // Phase 2: deadband, steady-tag checkpoint, srv_publish_ms, 250-tag perf
 // ---------------------------------------------------------------------------
 
-/// `BadFilterNotAllowed`, returned for deadband filters on non-numeric nodes.
-const BAD_FILTER_NOT_ALLOWED: u32 = 0x8045_0000;
-
 fn tag_with(
     address: &str,
     scan_rate_ms: u32,
@@ -775,32 +772,38 @@ async fn absolute_deadband_suppresses_small_changes_and_passes_steps() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn non_numeric_deadband_returns_bad_filter_not_allowed_without_breaking_numeric() {
+async fn non_numeric_deadband_falls_back_to_null_filter_without_losing_tags() {
     let rig = Rig::start().await;
+    rig.server.set_frozen(true);
+    rig.server
+        .write("Line1.Temp", opcua_types::Variant::Double(20.0))
+        .unwrap();
+
     let tags = vec![
         tag_with("Line1.Temp", 250, Some(0.5)),
         tag_with("Line1.Running", 250, Some(1.0)),
         tag_with("Line1.State", 250, Some(1.0)),
     ];
     let reported = rig.apply_and_wait(rig.config(1, &tags, |_| {})).await;
-    assert_eq!(reported.applied, 1);
-    assert_eq!(reported.failed, 2);
-    for failed in &reported.failed_sample {
-        assert_eq!(failed.s, BAD_FILTER_NOT_ALLOWED, "{failed:?}");
+    assert_eq!(reported.applied, 3);
+    assert_eq!(reported.failed, 0);
+
+    let initial = collect(&rig.client, Duration::from_millis(800)).await;
+    for id in [1u32, 2, 3] {
         assert!(
-            failed.a == "Line1.Running" || failed.a == "Line1.State",
-            "{failed:?}"
+            initial.iter().any(|s| s.id == id),
+            "tag id={id} should report after deadband fallback: {initial:?}"
         );
     }
 
-    let samples = collect(&rig.client, Duration::from_millis(1_200)).await;
+    // Numeric Line1.Temp still applies its deadband filter.
+    rig.server
+        .write("Line1.Temp", opcua_types::Variant::Double(20.2))
+        .unwrap();
+    let suppressed = collect(&rig.client, Duration::from_millis(700)).await;
     assert!(
-        samples.iter().any(|s| s.id == 1),
-        "numeric Line1.Temp should keep flowing"
-    );
-    assert!(
-        samples.iter().all(|s| s.id == 1),
-        "rejected non-numeric tags must not emit samples: {samples:?}"
+        suppressed.iter().all(|s| s.id != 1),
+        "numeric deadband should still suppress ±0.2: {suppressed:?}"
     );
 }
 

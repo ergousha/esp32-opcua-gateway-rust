@@ -519,12 +519,76 @@ impl Connection {
                 items.len()
             ));
         }
-        Ok(created
+        let mut outcomes: Vec<ItemOutcome> = created
             .into_iter()
             .map(|result| ItemOutcome {
                 status: result.result.status_code.bits(),
             })
-            .collect())
+            .collect();
+
+        // Servers may reject deadband filters on non-numeric nodes (or lack
+        // filter support altogether). Retry those items once without a filter
+        // so existing bundles never lose tags silently.
+        let mut fallback_indices = Vec::new();
+        let mut fallback_requests = Vec::new();
+        for (idx, (item, outcome)) in items.iter().zip(&outcomes).enumerate() {
+            let has_deadband = item.tag.deadband.is_some_and(|d| d.is_finite() && d > 0.0);
+            let status = StatusCode::from(outcome.status);
+            let filter_rejected = status == StatusCode::BadFilterNotAllowed
+                || status == StatusCode::BadMonitoredItemFilterUnsupported;
+            if has_deadband && filter_rejected {
+                log::warn!(
+                    "tag id={} {} rejected deadband {:?} ({status}); retrying without filter",
+                    item.tag.id,
+                    item.tag.address,
+                    item.tag.deadband
+                );
+                let node_id = NodeId::from_str(&item.tag.node_id)
+                    .map_err(|e| anyhow!("unparseable NodeId {}: {e:?}", item.tag.node_id))?;
+                fallback_indices.push(idx);
+                fallback_requests.push(MonitoredItemCreateRequest {
+                    item_to_monitor: ReadValueId::from(node_id),
+                    monitoring_mode: MonitoringMode::Reporting,
+                    requested_parameters: MonitoringParameters {
+                        client_handle: item.client_handle,
+                        sampling_interval: item.tag.scan_rate_ms as f64,
+                        filter: ExtensionObject::null(),
+                        queue_size: ITEM_QUEUE_SIZE,
+                        discard_oldest: true,
+                    },
+                });
+            }
+        }
+        if !fallback_requests.is_empty() {
+            let retried = self
+                .session
+                .create_monitored_items(
+                    subscription_id,
+                    TimestampsToReturn::Both,
+                    fallback_requests,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "retrying {} monitored items without deadband: {e}",
+                        fallback_indices.len()
+                    )
+                })?;
+            if retried.len() != fallback_indices.len() {
+                return Err(anyhow!(
+                    "server answered {} of {} deadband-fallback requests",
+                    retried.len(),
+                    fallback_indices.len()
+                ));
+            }
+            for (idx, result) in fallback_indices.into_iter().zip(retried) {
+                outcomes[idx] = ItemOutcome {
+                    status: result.result.status_code.bits(),
+                };
+            }
+        }
+
+        Ok(outcomes)
     }
 
     /// Closes the session and stops the event loop.

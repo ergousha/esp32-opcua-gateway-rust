@@ -211,10 +211,14 @@ pub fn encode(samples: Vec<Sample>) -> Vec<Value> {
     batches.extend(batcher.flush(0).map(|(batch, _)| batch));
     let mut out = Vec::new();
     for b in batches {
-        let chunks = b
+        let encoded = b
             .encode_gzip_chunks(settings.batch_max_bytes)
             .expect("batches gzip-encode within budget");
-        for chunk in chunks {
+        assert_eq!(
+            encoded.skipped_samples, 0,
+            "no test sample should be skipped"
+        );
+        for chunk in encoded.chunks {
             assert_eq!(&chunk.gzip[..2], &[0x1f, 0x8b], "must be RFC 1952 gzip");
             assert!(
                 chunk.gzip.len() <= settings.batch_max_bytes,

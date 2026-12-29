@@ -60,6 +60,7 @@ pub struct Publisher {
     last_error_ms: Option<i64>,
     failing: bool,
     dropped_batches: u64,
+    dropped_samples: u64,
     published_batches: u64,
     published_wire_bytes: u64,
     published_raw_bytes: u64,
@@ -100,6 +101,7 @@ impl Publisher {
             last_error_ms: None,
             failing: false,
             dropped_batches: 0,
+            dropped_samples: 0,
             published_batches: 0,
             published_wire_bytes: 0,
             published_raw_bytes: 0,
@@ -164,6 +166,12 @@ impl Publisher {
         self.dropped_batches
     }
 
+    /// Individual samples skipped because even alone they compressed above the
+    /// wire limit.
+    pub fn dropped_samples(&self) -> u64 {
+        self.dropped_samples
+    }
+
     /// Batches currently buffered awaiting MQTT delivery.
     pub fn pending_batches(&self) -> usize {
         self.pending.len()
@@ -221,14 +229,15 @@ impl Publisher {
                         active.topic.clone(),
                         active.qos,
                         active.max_bytes,
+                        active.batcher.last_flushed_estimate(),
                         batch,
                         reason,
                     ));
                 }
             }
         }
-        for (topic, qos, max_bytes, batch, reason) in flushed {
-            self.enqueue(topic, qos, max_bytes, batch, reason);
+        for (topic, qos, max_bytes, last_estimate, batch, reason) in flushed {
+            self.enqueue(topic, qos, max_bytes, last_estimate, batch, reason);
         }
     }
 
@@ -236,13 +245,19 @@ impl Publisher {
     /// loop turn.
     pub fn tick(&mut self, client: &mut impl MqttTransport, now_ms: i64) {
         let aged = self.active.as_mut().and_then(|active| {
-            active
-                .batcher
-                .poll(now_ms)
-                .map(|(b, r)| (active.topic.clone(), active.qos, active.max_bytes, b, r))
+            active.batcher.poll(now_ms).map(|(b, r)| {
+                (
+                    active.topic.clone(),
+                    active.qos,
+                    active.max_bytes,
+                    active.batcher.last_flushed_estimate(),
+                    b,
+                    r,
+                )
+            })
         });
-        if let Some((topic, qos, max_bytes, batch, reason)) = aged {
-            self.enqueue(topic, qos, max_bytes, batch, reason);
+        if let Some((topic, qos, max_bytes, last_estimate, batch, reason)) = aged {
+            self.enqueue(topic, qos, max_bytes, last_estimate, batch, reason);
         }
 
         if let Some(last_err) = self.last_error_ms {
@@ -318,13 +333,19 @@ impl Publisher {
 
     fn flush_active(&mut self, now_ms: i64) {
         let flushed = self.active.as_mut().and_then(|active| {
-            active
-                .batcher
-                .flush(now_ms)
-                .map(|(b, r)| (active.topic.clone(), active.qos, active.max_bytes, b, r))
+            active.batcher.flush(now_ms).map(|(b, r)| {
+                (
+                    active.topic.clone(),
+                    active.qos,
+                    active.max_bytes,
+                    active.batcher.last_flushed_estimate(),
+                    b,
+                    r,
+                )
+            })
         });
-        if let Some((topic, qos, max_bytes, batch, reason)) = flushed {
-            self.enqueue(topic, qos, max_bytes, batch, reason);
+        if let Some((topic, qos, max_bytes, last_estimate, batch, reason)) = flushed {
+            self.enqueue(topic, qos, max_bytes, last_estimate, batch, reason);
         }
     }
 
@@ -333,21 +354,50 @@ impl Publisher {
         topic: String,
         qos: QoS,
         max_bytes: usize,
+        last_estimate: usize,
         batch: Batch,
         reason: FlushReason,
     ) {
         let count = batch.d.len();
         let limit = max_bytes.min(self.store_forward_max_bytes);
-        let chunks = match batch.encode_gzip_chunks(limit) {
-            Ok(c) => c,
+        let encoded = match batch.encode_gzip_chunks(limit) {
+            Ok(e) => e,
             Err(e) => {
                 log::error!("dropping {count}-sample batch: {e}");
                 self.dropped_batches += 1;
                 return;
             }
         };
+        if encoded.skipped_samples > 0 {
+            self.dropped_samples += encoded.skipped_samples as u64;
+        }
 
-        for chunk in chunks {
+        // Adapt the uncompressed staging cap toward ~95% of the wire limit so
+        // real industrial compression ratios pack tightly without bisecting.
+        if reason == FlushReason::Bytes && encoded.skipped_samples == 0 && last_estimate > 0 {
+            if let Some(active) = self.active.as_mut() {
+                if active.max_bytes == max_bytes && active.topic == topic {
+                    let current = active.batcher.staging_bytes();
+                    let min_staging = limit;
+                    let max_staging = limit.saturating_mul(8);
+                    let next = if encoded.chunks.len() == 1 {
+                        let wire_len = encoded.chunks[0].gzip.len().max(1);
+                        let target_wire = (limit * 95) / 100;
+                        let ideal = (last_estimate.saturating_mul(target_wire)) / wire_len;
+                        ((current.saturating_mul(3)).saturating_add(ideal)) / 4
+                    } else if encoded.chunks.len() > 1 {
+                        (current.saturating_mul(85)) / 100
+                    } else {
+                        current
+                    };
+                    active
+                        .batcher
+                        .set_staging_bytes(next.clamp(min_staging, max_staging));
+                }
+            }
+        }
+
+        for chunk in encoded.chunks {
             let len = chunk.gzip.len();
             // Evict oldest batches first when the byte cap is reached.
             while self.pending_bytes + len > self.store_forward_max_bytes {
@@ -589,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_batch_is_dropped_without_entering_queue() {
+    fn oversized_single_sample_is_skipped_and_counted() {
         let mut pubr = Publisher::with_options(
             &telemetry("dt/gw/opcua", 1_000, 1_000),
             STORE_FORWARD_CAP_BYTES,
@@ -601,9 +651,41 @@ mod tests {
         let mut mqtt = FakeMqtt::new(true);
         pubr.ingest(vec![sample(1, 1_000, 123.456)], 1_000);
         pubr.flush(&mut mqtt, 1_000);
-        assert_eq!(pubr.dropped_batches(), 1);
+        assert_eq!(pubr.dropped_samples(), 1);
+        assert_eq!(pubr.dropped_batches(), 0);
         assert_eq!(pubr.pending_batches(), 0);
         assert!(mqtt.publishes.is_empty());
+    }
+
+    #[test]
+    fn adaptive_staging_grows_toward_target_wire_cap() {
+        let mut settings = telemetry("dt/gw/opcua", 3_700, 60_000);
+        settings.batch_max_items = 1_000;
+        let mut pubr = Publisher::with_options(
+            &settings,
+            STORE_FORWARD_CAP_BYTES,
+            PublishLimits {
+                publishes_per_minute: 60,
+                max_message_bytes: 5_120,
+            },
+        );
+        let initial = pubr.active.as_ref().unwrap().batcher.staging_bytes();
+        let mut mqtt = FakeMqtt::new(true);
+        for round in 0..5i64 {
+            let base = round * 10_000;
+            let samples: Vec<_> = (1..=600u32)
+                .map(|id| sample(id, base + id as i64, 20.0 + (id % 20) as f64 * 0.25))
+                .collect();
+            pubr.ingest(samples, base);
+            pubr.tick(&mut mqtt, base);
+        }
+        let adjusted = pubr.active.as_ref().unwrap().batcher.staging_bytes();
+        assert!(
+            adjusted > initial,
+            "expected adaptive staging to grow from {initial}, got {adjusted}"
+        );
+        assert_eq!(pubr.dropped_samples(), 0);
+        assert_eq!(pubr.dropped_batches(), 0);
     }
 
     #[test]
