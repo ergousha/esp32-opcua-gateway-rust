@@ -225,3 +225,113 @@ func TestIdentityPreservingImportAndExport(t *testing.T) {
 		t.Fatalf("exported CSV missing preserved identity:\n%s", string(exported))
 	}
 }
+
+func TestImportTwoPassRenameAndReuseOldAddress(t *testing.T) {
+	base := DefaultConfig("default", "local-gw", true)
+	uA := "01950000-0000-7000-8000-00000000000a"
+	base.Tags = []TagConfig{{
+		TagUUID:    uA,
+		Alias:      1,
+		Address:    "X",
+		ScanRateMs: 1000,
+		Enabled:    true,
+	}}
+	base.NextAlias = 2
+
+	csvBody := "tag_uuid,address,scan_rate_ms\n" + uA + ",Y,1000\n,X,2000\n"
+	rows, errs, err := ParseImportPayload([]byte(csvBody), "csv")
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("parse: err=%v errs=%v", err, errs)
+	}
+
+	for _, mode := range []ImportMode{ImportMerge, ImportReplace} {
+		res := ApplyImport(base, rows, errs, mode, false, DefaultLimits())
+		if len(res.Errors) > 0 {
+			t.Fatalf("mode=%s unexpected errors: %+v", mode, res.Errors)
+		}
+		if res.TotalTags != 2 || res.PreservedByUUID != 1 || res.NewTags != 1 || res.PreservedByAddr != 0 {
+			t.Fatalf("mode=%s unexpected counts: %+v", mode, res)
+		}
+		var tagA, tagNew *TagConfig
+		for i := range res.Config.Tags {
+			if res.Config.Tags[i].TagUUID == uA {
+				tagA = &res.Config.Tags[i]
+			} else {
+				tagNew = &res.Config.Tags[i]
+			}
+		}
+		if tagA == nil || tagA.Address != "Y" || tagA.Alias != 1 {
+			t.Fatalf("mode=%s expected tag A renamed to Y keeping alias 1, got %+v", mode, tagA)
+		}
+		if tagNew == nil || tagNew.Address != "X" || tagNew.Alias != 2 {
+			t.Fatalf("mode=%s expected new tag at X with alias 2, got %+v", mode, tagNew)
+		}
+	}
+}
+
+func TestImportPreservesOmittedColumnsAndChecksNamespace(t *testing.T) {
+	base := DefaultConfig("default", "local-gw", true)
+	base.Instance.NS = 2
+	db := 0.5
+	u1 := "01950000-0000-7000-8000-000000000001"
+	base.Tags = []TagConfig{{
+		TagUUID:    u1,
+		Alias:      1,
+		Address:    "Motor.Temp",
+		ScanRateMs: 5000,
+		Deadband:   &db,
+		DataType:   "Double",
+		Label:      "Motor Temperature",
+		Unit:       "C",
+		Enabled:    false,
+	}}
+	base.NextAlias = 2
+
+	// CSV with only `address` column must keep disabled state, 5000 ms scan rate, deadband, label, unit, data_type.
+	rows, errs, err := ParseImportPayload([]byte("address\nMotor.Temp\n"), "csv")
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("parse: %v %v", err, errs)
+	}
+	res := ApplyImport(base, rows, errs, ImportMerge, false, DefaultLimits())
+	if len(res.Errors) > 0 {
+		t.Fatalf("unexpected errors: %+v", res.Errors)
+	}
+	got := res.Config.Tags[0]
+	if got.Enabled || got.ScanRateMs != 5000 || got.Deadband == nil || *got.Deadband != 0.5 || got.Label != "Motor Temperature" || got.Unit != "C" || got.DataType != "Double" {
+		t.Fatalf("omitted columns were overwritten: %+v", got)
+	}
+
+	// JSON with wrong namespace_index must produce a row error.
+	nsJSON := `[{"address":"Other.Node","namespace_index":4,"scan_rate_ms":1000}]`
+	nsRows, nsErrs, err := ParseImportPayload([]byte(nsJSON), "json")
+	if err != nil {
+		t.Fatalf("parse ns json: %v", err)
+	}
+	nsRes := ApplyImport(base, nsRows, nsErrs, ImportMerge, true, DefaultLimits())
+	if len(nsRes.Errors) == 0 || !strings.Contains(nsRes.Errors[0].Message, "namespace_index 4") {
+		t.Fatalf("expected namespace_index mismatch error, got %+v", nsRes.Errors)
+	}
+}
+
+func TestCompileExplicitNullNSURIWhenCleared(t *testing.T) {
+	cfg := DefaultConfig("default", "gw-1", true)
+	cfg.Instance.NSURI = ""
+	cfg.Tags = []TagConfig{{
+		TagUUID:    "01950000-0000-7000-8000-000000000001",
+		Alias:      1,
+		Address:    "Tag1",
+		ScanRateMs: 1000,
+		Enabled:    true,
+	}}
+	res, err := Compile(cfg, 1, DefaultLimits())
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	raw, err := json.Marshal(res.Desired)
+	if err != nil {
+		t.Fatalf("marshal desired: %v", err)
+	}
+	if !strings.Contains(string(raw), `"ns_uri":null`) {
+		t.Fatalf("expected explicit ns_uri:null in desired shadow, got %s", string(raw))
+	}
+}

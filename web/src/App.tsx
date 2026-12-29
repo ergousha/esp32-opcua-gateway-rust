@@ -1,5 +1,5 @@
 import type { User, UserManager } from "oidc-client-ts";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiClient, ConflictError } from "./api";
 import { createUserManager, isAuthCallback, signOutAws, userName, userRole } from "./auth";
 import { ImportModal } from "./components/ImportModal";
@@ -21,6 +21,9 @@ export function App() {
   const [selectedThing, setSelectedThing] = useState<string>("");
   const [data, setData] = useState<ConfigResponse | null>(null);
   const [draft, setDraft] = useState<GatewayConfig | null>(null);
+  // Keep the ETag that `draft` was loaded/saved from separately from `data.etag`
+  // so refreshing live status while dirty never defeats optimistic concurrency.
+  const [draftEtag, setDraftEtag] = useState<string>("");
   const [dirty, setDirty] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
 
@@ -32,13 +35,30 @@ export function App() {
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [conflict, setConflict] = useState<ConflictError | null>(null);
 
+  const selectedThingRef = useRef(selectedThing);
+  selectedThingRef.current = selectedThing;
+  const draftEtagRef = useRef(draftEtag);
+  draftEtagRef.current = draftEtag;
+  const configReqSeqRef = useRef(0);
+  const telemetryReqSeqRef = useRef(0);
+
   useEffect(() => {
+    let cleanupEvents: (() => void) | undefined;
     loadConfig()
       .then((c) => {
         setAppCfg(c);
         if (c.mode === "aws") {
           const um = createUserManager(c);
           setUserMgr(um);
+          const onLoaded = (loaded: User) => setUser(loaded);
+          const onUnloaded = () => setUser(null);
+          um.events.addUserLoaded(onLoaded);
+          um.events.addUserUnloaded(onUnloaded);
+          cleanupEvents = () => {
+            um.events.removeUserLoaded(onLoaded);
+            um.events.removeUserUnloaded(onUnloaded);
+          };
+
           if (isAuthCallback(window.location.search)) {
             um.signinRedirectCallback()
               .then((u) => {
@@ -52,6 +72,9 @@ export function App() {
         }
       })
       .catch((e) => setCfgErr(e instanceof Error ? e.message : String(e)));
+    return () => {
+      cleanupEvents?.();
+    };
   }, []);
 
   const api = useMemo(() => {
@@ -65,33 +88,54 @@ export function App() {
 
   const role = appCfg?.mode === "local" ? "owner" : user ? userRole(user) : "none";
   const readOnly = role !== "owner";
+  const isThingReady = Boolean(
+    data && draft && selectedThing && data.config.thing === selectedThing && draft.thing === selectedThing,
+  );
 
   const refreshThings = useCallback(async () => {
     if (!api) return;
     try {
       const res = await api.listThings();
       setThings(res.things);
-      if (!selectedThing && res.things.length > 0) {
+      if (!selectedThingRef.current && res.things.length > 0) {
         setSelectedThing(res.things[0]?.thing ?? "");
       }
     } catch (e) {
       setErrMsg(e instanceof Error ? e.message : String(e));
     }
-  }, [api, selectedThing]);
+  }, [api]);
 
   const refreshThingData = useCallback(
     async (thing: string, preserveDraft = false) => {
       if (!api || !thing) return;
+      const seq = ++configReqSeqRef.current;
       try {
         const res = await api.getConfig(thing);
+        if (selectedThingRef.current !== thing || seq !== configReqSeqRef.current) {
+          return;
+        }
         setData(res);
-        setConflict(null);
-        if (!preserveDraft) {
+        if (preserveDraft) {
+          const baseEtag = draftEtagRef.current;
+          if (baseEtag && res.etag !== baseEtag) {
+            setConflict(
+              new ConflictError(
+                `Another session updated this gateway to ${res.etag} while you have unsaved edits on ${baseEtag}`,
+                res.revision,
+                res.etag,
+              ),
+            );
+          }
+        } else {
           setDraft(res.config);
+          setDraftEtag(res.etag);
           setDirty(false);
+          setConflict(null);
         }
       } catch (e) {
-        setErrMsg(e instanceof Error ? e.message : String(e));
+        if (selectedThingRef.current === thing && seq === configReqSeqRef.current) {
+          setErrMsg(e instanceof Error ? e.message : String(e));
+        }
       }
     },
     [api],
@@ -100,11 +144,17 @@ export function App() {
   const refreshTelemetry = useCallback(
     async (thing: string) => {
       if (!api || !thing) return;
+      const seq = ++telemetryReqSeqRef.current;
       try {
         const snap = await api.getTelemetry(thing, 200);
+        if (selectedThingRef.current !== thing || seq !== telemetryReqSeqRef.current) {
+          return;
+        }
         setTelemetry(snap);
       } catch (e) {
-        setErrMsg(e instanceof Error ? e.message : String(e));
+        if (selectedThingRef.current === thing && seq === telemetryReqSeqRef.current) {
+          setErrMsg(e instanceof Error ? e.message : String(e));
+        }
       }
     },
     [api],
@@ -117,6 +167,20 @@ export function App() {
   }, [api, refreshThings]);
 
   useEffect(() => {
+    // Clear previous gateway's state immediately so stale data/draft can never
+    // be saved or deployed to the newly selected gateway.
+    configReqSeqRef.current++;
+    telemetryReqSeqRef.current++;
+    setData(null);
+    setDraft(null);
+    setDraftEtag("");
+    setDirty(false);
+    setTelemetry(null);
+    setConflict(null);
+    setNotice(null);
+    setErrMsg(null);
+    setShowImport(false);
+
     if (api && selectedThing) {
       void refreshThingData(selectedThing, false);
       void refreshTelemetry(selectedThing);
@@ -135,15 +199,33 @@ export function App() {
     return () => window.clearInterval(id);
   }, [autoRefresh, selectedThing, dirty, refreshThingData, refreshTelemetry]);
 
+  const confirmDiscardIfDirty = (actionLabel: string): boolean => {
+    if (!dirty) return true;
+    return window.confirm(`You have unsaved changes. Discard them and ${actionLabel}?`);
+  };
+
+  const handleSelectThing = (nextThing: string) => {
+    if (nextThing === selectedThing) return;
+    if (!confirmDiscardIfDirty(`switch to ${nextThing}`)) return;
+    setSelectedThing(nextThing);
+  };
+
+  const handleOpenImport = () => {
+    if (!confirmDiscardIfDirty("open the import dialog")) return;
+    setShowImport(true);
+  };
+
   const handleSaveDraft = async (): Promise<string | null> => {
-    if (!api || !draft || !data || !selectedThing) return null;
+    if (!api || !draft || !isThingReady || !draftEtag) return null;
     setBusy(true);
     setErrMsg(null);
     setNotice(null);
     try {
-      const saved = await api.saveConfig(selectedThing, draft, data.etag);
+      const saved = await api.saveConfig(selectedThing, draft, draftEtag);
       setDraft(saved.config);
+      setDraftEtag(saved.etag);
       setDirty(false);
+      setConflict(null);
       setNotice(`Saved draft (${saved.etag}).`);
       await refreshThingData(selectedThing, false);
       return saved.etag;
@@ -160,18 +242,34 @@ export function App() {
   };
 
   const handleDeploy = async (etagOverride?: string, rollbackVersion?: number) => {
-    if (!api || !data || !selectedThing) return;
+    if (!api || !selectedThing) return;
+    if (!etagOverride && !isThingReady) return;
+    if (rollbackVersion && !confirmDiscardIfDirty(`rollback to v${rollbackVersion}`)) return;
+
     setBusy(true);
     setErrMsg(null);
     setNotice(null);
+    let currentEtag = etagOverride ?? draftEtag;
+    let savedBeforeDeploy = Boolean(etagOverride);
     try {
-      let currentEtag = etagOverride ?? data.etag;
       if (dirty && !rollbackVersion && draft && !etagOverride) {
         const saved = await api.saveConfig(selectedThing, draft, currentEtag);
         currentEtag = saved.etag;
+        savedBeforeDeploy = true;
+        // Commit saved draft/etag immediately so a subsequent deploy error never
+        // leaves the UI on a stale ETag.
+        setDraft(saved.config);
+        setDraftEtag(saved.etag);
         setDirty(false);
+        setConflict(null);
+        setData((prev) =>
+          prev && prev.config.thing === selectedThing
+            ? { ...prev, revision: saved.revision, etag: saved.etag, config: saved.config }
+            : prev,
+        );
       }
       const dep = await api.deploy(selectedThing, currentEtag, rollbackVersion);
+      setDraftEtag(dep.etag);
       setNotice(
         `Deployed v${dep.version} (${dep.enabled_tags} tags, ${dep.bundle_bytes} B, sha256 ${dep.sha256.slice(0, 12)}…).`,
       );
@@ -182,22 +280,35 @@ export function App() {
       } else {
         setErrMsg(e instanceof Error ? e.message : String(e));
       }
+      // Refresh when server revision moved (e.g., save or import succeeded before deploy failed).
+      if (savedBeforeDeploy) {
+        await refreshThingData(selectedThing, false);
+      }
     } finally {
       setBusy(false);
     }
   };
 
   const handleDisable = async () => {
-    if (!api || !data || !selectedThing) return;
+    if (!api || !isThingReady || !draftEtag) return;
     setBusy(true);
     setErrMsg(null);
     setNotice(null);
     try {
-      await api.disable(selectedThing, data.etag);
+      const res = await api.disable(selectedThing, draftEtag);
+      // Preserve unsaved draft edits while advancing the ETag to the disabled revision.
+      if (res.etag) {
+        setDraftEtag(res.etag);
+      }
+      setDraft((prev) => (prev ? { ...prev, enabled: false } : prev));
       setNotice("Sent disable command (desired.enabled = false). Gateway will transition to Idle.");
-      await refreshThingData(selectedThing, false);
+      await refreshThingData(selectedThing, dirty);
     } catch (e) {
-      setErrMsg(e instanceof Error ? e.message : String(e));
+      if (e instanceof ConflictError) {
+        setConflict(e);
+      } else {
+        setErrMsg(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -257,7 +368,7 @@ export function App() {
         <div className="topbar-left">
           <h1>OPC UA Gateway Manager</h1>
           <span className="badge badge-muted">{appCfg.mode.toUpperCase()}</span>
-          <select value={selectedThing} onChange={(e) => setSelectedThing(e.target.value)} aria-label="Select gateway thing">
+          <select value={selectedThing} onChange={(e) => handleSelectThing(e.target.value)} aria-label="Select gateway thing">
             {things.map((t) => (
               <option key={t.thing} value={t.thing}>
                 {t.thing} ({t.state})
@@ -267,13 +378,23 @@ export function App() {
         </div>
 
         <div className="topbar-right">
-          {data && <span className="mono muted">{data.etag}</span>}
-          {!readOnly && draft && (
+          {draftEtag && <span className="mono muted">{draftEtag}</span>}
+          {!readOnly && (
             <>
-              <button type="button" className="btn btn-secondary btn-sm" disabled={busy || !dirty} onClick={handleSaveDraft}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={busy || !dirty || !isThingReady}
+                onClick={handleSaveDraft}
+              >
                 Save Draft
               </button>
-              <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => handleDeploy()}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busy || !isThingReady}
+                onClick={() => handleDeploy()}
+              >
                 {busy ? "Working..." : "Deploy"}
               </button>
             </>
@@ -331,7 +452,7 @@ export function App() {
           </button>
         </nav>
 
-        {data && draft && activeTab === "tags" && (
+        {isThingReady && data && draft && activeTab === "tags" && (
           <TagTable
             tags={draft.tags}
             limits={data.limits}
@@ -340,12 +461,12 @@ export function App() {
               setDraft({ ...draft, tags: nextTags });
               setDirty(true);
             }}
-            onOpenImport={() => setShowImport(true)}
+            onOpenImport={handleOpenImport}
             onExport={handleExport}
           />
         )}
 
-        {data && draft && activeTab === "settings" && (
+        {isThingReady && data && draft && activeTab === "settings" && (
           <SettingsPanel
             config={draft}
             readOnly={readOnly}
@@ -356,7 +477,7 @@ export function App() {
           />
         )}
 
-        {data && activeTab === "status" && (
+        {isThingReady && data && activeTab === "status" && (
           <LiveStatusPanel
             reported={data.reported}
             limits={data.limits}
@@ -367,13 +488,14 @@ export function App() {
             autoRefresh={autoRefresh}
             onToggleAutoRefresh={setAutoRefresh}
             onRefresh={() => refreshThingData(selectedThing, dirty)}
-            onRollback={(v) => handleDeploy(data.etag, v)}
+            onRollback={(v) => handleDeploy(undefined, v)}
             onDisable={handleDisable}
           />
         )}
 
-        {api && data && draft && activeTab === "telemetry" && (
+        {api && isThingReady && data && draft && activeTab === "telemetry" && (
           <TelemetryPanel
+            key={selectedThing}
             api={api}
             thing={selectedThing}
             tags={draft.tags}
@@ -382,16 +504,18 @@ export function App() {
           />
         )}
 
-        {showImport && api && data && draft && (
+        {showImport && api && isThingReady && data && draft && (
           <ImportModal
             api={api}
             thing={selectedThing}
             mode={appCfg.mode}
             defaultEndpoint={draft.instance.endpoint}
-            etag={data.etag}
+            etag={draftEtag}
             onClose={() => setShowImport(false)}
             onApplied={(newEtag, deployNow) => {
               setShowImport(false);
+              setDraftEtag(newEtag);
+              setDirty(false);
               if (deployNow) {
                 void handleDeploy(newEtag);
               } else {

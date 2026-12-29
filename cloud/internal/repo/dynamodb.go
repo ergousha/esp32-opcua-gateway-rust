@@ -118,20 +118,32 @@ func (d *DynamoRepo) SaveCurrent(ctx context.Context, cfg compiler.GatewayConfig
 		cfg.TenantID = "default"
 	}
 
-	// Read existing aliases so NextAlias never regresses and ALIASES stays append-only.
+	// Read existing aliases so NextAlias never regresses and ALIASES stays strictly append-only.
 	aliases, err := d.GetAliases(ctx, cfg.TenantID, cfg.Thing)
 	if err != nil {
 		return StoredConfig{}, err
 	}
-	aliasesChanged := false
-	for alias := range aliases {
+	uuidToAlias := make(map[string]uint32, len(aliases))
+	for alias, uuid := range aliases {
+		uuidToAlias[uuid] = alias
 		if alias >= cfg.NextAlias {
 			cfg.NextAlias = alias + 1
 		}
 	}
 	for _, t := range cfg.Tags {
 		if t.Alias > 0 && t.TagUUID != "" {
-			if aliases[t.Alias] != t.TagUUID {
+			if existingUUID, ok := aliases[t.Alias]; ok && existingUUID != t.TagUUID {
+				return StoredConfig{}, fmt.Errorf("%w: alias %d is already permanently mapped to %s", ErrAliasConflict, t.Alias, existingUUID)
+			}
+			if existingAlias, ok := uuidToAlias[t.TagUUID]; ok && existingAlias != t.Alias {
+				return StoredConfig{}, fmt.Errorf("%w: tag_uuid %s is already permanently mapped to alias %d", ErrAliasConflict, t.TagUUID, existingAlias)
+			}
+		}
+	}
+	aliasesChanged := false
+	for _, t := range cfg.Tags {
+		if t.Alias > 0 && t.TagUUID != "" {
+			if _, exists := aliases[t.Alias]; !exists {
 				aliases[t.Alias] = t.TagUUID
 				aliasesChanged = true
 			}

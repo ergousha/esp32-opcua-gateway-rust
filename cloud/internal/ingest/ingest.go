@@ -167,10 +167,12 @@ func (d *Decoder) DecodeGzipBatch(ctx context.Context, tenantID, thing string, g
 
 		tagUUID := aliases[alias]
 		if tagUUID == "" && d.lookup != nil && !refreshed {
-			if fresh, err := d.refreshAliases(ctx, tenantID, thing); err == nil {
-				aliases = fresh
-				tagUUID = aliases[alias]
+			fresh, err := d.refreshAliases(ctx, tenantID, thing)
+			if err != nil {
+				return DecodeResult{}, fmt.Errorf("looking up aliases for %s/%s: %w", tenantID, thing, err)
 			}
+			aliases = fresh
+			tagUUID = aliases[alias]
 			refreshed = true
 		}
 

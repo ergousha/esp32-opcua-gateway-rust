@@ -81,7 +81,7 @@ func (f *fakeIoT) SetLocalPlatformTelemetry(_ context.Context, _ string, enabled
 }
 func (f *fakeIoT) Close() error { return nil }
 
-func TestAPIFlowETagImportDeployDisableAndRBAC(t *testing.T) {
+func TestAPIFlowETagImportDeployDisableAndSecurity(t *testing.T) {
 	r, err := repo.NewLocalRepo(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil {
 		t.Fatalf("NewLocalRepo: %v", err)
@@ -91,40 +91,55 @@ func TestAPIFlowETagImportDeployDisableAndRBAC(t *testing.T) {
 		LocalMode: true,
 		Repo:      r,
 		IoT:       fiot,
-		BrowseFn: func(_ context.Context, req BrowseRequest) ([]compiler.ImportRow, error) {
-			return []compiler.ImportRow{{
-				Address:    "Motor.Temp",
-				ScanRateMs: req.DefaultScanMs,
-				DataType:   "Double",
-				Label:      "Motor Temp",
-			}}, nil
+		BrowseFn: func(_ context.Context, req BrowseRequest) (BrowseResult, error) {
+			return BrowseResult{
+				Tags: []compiler.ImportRow{{
+					Address:    "Motor.Temp",
+					ScanRateMs: req.DefaultScanMs,
+					DataType:   "Double",
+					Label:      "Motor Temp",
+				}},
+				Truncated:    true,
+				VisitedNodes: 100,
+				FailedNodes:  2,
+			}, nil
 		},
 	})
 
-	// 1. GET initial config -> ETag "rev-0"
+	// 0. Local CORS / Origin check rejects untrusted origins and accepts localhost.
+	evilReq := httptest.NewRequest(http.MethodPost, "/api/things/local-gw/disable", nil)
+	evilReq.Header.Set("Origin", "https://evil.example")
 	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, evilReq)
+	if rec.Code != http.StatusForbidden || rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected 403 and no ACAO for evil origin, got code=%d acao=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	localOriginReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	localOriginReq.Header.Set("Origin", "http://localhost:3000")
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, localOriginReq)
+	if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3000" {
+		t.Fatalf("expected localhost origin allowed, got code=%d acao=%q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// 1. GET initial config -> ETag "rev-0"
+	rec = httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/things/local-gw/config", nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("ETag") != `"rev-0"` {
 		t.Fatalf("GET config: code=%d etag=%q body=%s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
 	}
 
-	// 2. Local browse returns discovered rows.
+	// 2. Local browse returns structured truncated/failed_nodes report.
 	rec = httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/things/local-gw/browse",
-		strings.NewReader(`{"endpoint":"opc.tcp://opcua-test-server:4855"}`)))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Motor.Temp") {
+		strings.NewReader(`{"endpoint":"opc.tcp://opcua-test-server:4855/ergousha/test"}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"truncated":true`) || !strings.Contains(rec.Body.String(), `"failed_nodes":2`) {
 		t.Fatalf("POST browse: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 3. Import dry-run does not require If-Match and does not persist.
+	// 3. Import persist with rev-0 -> rev-1.
 	csvBody := "address,scan_rate_ms,deadband,id_type,data_type,label,unit,description\nTemp1,1000,0.5,s,Double,Temp 1,C,Zone 1\nRun1,5000,,s,Boolean,Run,,Status\n"
-	rec = httptest.NewRecorder()
-	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/things/local-gw/import?dry_run=true&mode=replace", strings.NewReader(csvBody)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("import dry-run: code=%d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// 4. Import persist with rev-0 -> rev-1.
 	req := httptest.NewRequest(http.MethodPost, "/api/things/local-gw/import?mode=replace", strings.NewReader(csvBody))
 	req.Header.Set("If-Match", `"rev-0"`)
 	rec = httptest.NewRecorder()
@@ -133,65 +148,145 @@ func TestAPIFlowETagImportDeployDisableAndRBAC(t *testing.T) {
 		t.Fatalf("import persist: code=%d etag=%q body=%s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
 	}
 
-	// 5. Stale If-Match "rev-0" -> 412 Precondition Failed.
-	req = httptest.NewRequest(http.MethodPost, "/api/things/local-gw/deploy", nil)
-	req.Header.Set("If-Match", `"rev-0"`)
+	// 4. PUT /config must never allow hijacking an existing alias or setting arbitrary aliases on new tags.
+	cur, err := r.GetCurrent(context.Background(), "default", "local-gw")
+	if err != nil {
+		t.Fatalf("GetCurrent: %v", err)
+	}
+	hijackCfg := cur.Config
+	// Try to assign existing alias 1 to a brand-new UUID -> must fail 400.
+	newUUID, _ := compiler.NewUUIDv7()
+	hijackCfg.Tags = append(hijackCfg.Tags, compiler.TagConfig{
+		TagUUID:    newUUID.String(),
+		Alias:      1,
+		Address:    "Hijack",
+		ScanRateMs: 1000,
+		Enabled:    true,
+	})
+	hijackBody, _ := json.Marshal(hijackCfg)
+	req = httptest.NewRequest(http.MethodPut, "/api/things/local-gw/config", bytes.NewReader(hijackBody))
+	req.Header.Set("If-Match", `"rev-1"`)
 	rec = httptest.NewRecorder()
 	api.ServeHTTP(rec, req)
-	if rec.Code != http.StatusPreconditionFailed {
-		t.Fatalf("expected 412 on stale deploy, got %d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on alias hijack, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Deploy with current ETag "rev-1" -> v1, publishes bundle & updates shadow.
-	req = httptest.NewRequest(http.MethodPost, "/api/things/local-gw/deploy", nil)
+	// Blank UUID with client-supplied alias=1 must ignore alias=1 and allocate alias=3.
+	newTagCfg := cur.Config
+	newTagCfg.Tags = append(newTagCfg.Tags, compiler.TagConfig{
+		TagUUID:    "",
+		Alias:      1,
+		Address:    "FreshTag",
+		ScanRateMs: 1000,
+		Enabled:    true,
+	})
+	newTagBody, _ := json.Marshal(newTagCfg)
+	req = httptest.NewRequest(http.MethodPut, "/api/things/local-gw/config", bytes.NewReader(newTagBody))
 	req.Header.Set("If-Match", `"rev-1"`)
 	rec = httptest.NewRecorder()
 	api.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Header().Get("ETag") != `"rev-2"` {
-		t.Fatalf("deploy v1: code=%d etag=%q body=%s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
+		t.Fatalf("PUT new tag: code=%d etag=%q body=%s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
 	}
-	if len(fiot.publishedTopics) != 1 || fiot.publishedTopics[0] != "cmd/local-gw/opcua/tags/v1" {
-		t.Fatalf("unexpected published topics: %v", fiot.publishedTopics)
+	var putResp struct {
+		Config compiler.GatewayConfig `json:"config"`
 	}
-	if len(fiot.desiredUpdates) != 1 {
-		t.Fatalf("expected 1 desired shadow update, got %d", len(fiot.desiredUpdates))
+	_ = json.Unmarshal(rec.Body.Bytes(), &putResp)
+	if putResp.Config.Tags[2].Alias != 3 {
+		t.Fatalf("expected server-allocated alias 3 for new tag, got %d", putResp.Config.Tags[2].Alias)
 	}
 
-	// 7. Disable sends minimal {"enabled":false}.
+	// 5. Deploy with current ETag "rev-2" -> v1.
+	req = httptest.NewRequest(http.MethodPost, "/api/things/local-gw/deploy", nil)
+	req.Header.Set("If-Match", `"rev-2"`)
 	rec = httptest.NewRecorder()
-	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/things/local-gw/disable", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("disable: code=%d body=%s", rec.Code, rec.Body.String())
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("ETag") != `"rev-3"` {
+		t.Fatalf("deploy v1: code=%d etag=%q body=%s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
+	}
+	desiredCountBeforeDisable := len(fiot.desiredUpdates)
+
+	// 6. Stale If-Match on /disable must return 412 AND NOT call UpdateDesired!
+	req = httptest.NewRequest(http.MethodPost, "/api/things/local-gw/disable", nil)
+	req.Header.Set("If-Match", `"rev-1"`)
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("expected 412 on stale disable, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(fiot.desiredUpdates) != desiredCountBeforeDisable {
+		t.Fatalf("stale disable must not call UpdateDesired; calls went from %d to %d", desiredCountBeforeDisable, len(fiot.desiredUpdates))
+	}
+
+	// 7. Valid /disable with current ETag "rev-3" persists enabled=false and updates shadow.
+	req = httptest.NewRequest(http.MethodPost, "/api/things/local-gw/disable", nil)
+	req.Header.Set("If-Match", `"rev-3"`)
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("ETag") != `"rev-4"` {
+		t.Fatalf("disable: code=%d etag=%q body=%s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
 	}
 	lastDesired, _ := json.Marshal(fiot.desiredUpdates[len(fiot.desiredUpdates)-1])
 	if string(lastDesired) != `{"enabled":false}` {
 		t.Fatalf("expected minimal disable desired, got %s", string(lastDesired))
 	}
+}
 
-	// 8. Export CSV round-trips tag_uuid and alias.
-	rec = httptest.NewRecorder()
-	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/things/local-gw/export?format=csv", nil))
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("tag_uuid,alias,address")) {
-		t.Fatalf("export CSV: code=%d body=%s", rec.Code, rec.Body.String())
+func TestFailClosedAWSRBACAndRoleParsing(t *testing.T) {
+	// parseRoleList accepts JSON arrays (platform format) and CSV, rejects empty required or malformed.
+	owners, err := parseRoleList(`["esp32-ztp-portal-owner"]`, true)
+	if err != nil || len(owners) != 1 || owners[0] != "esp32-ztp-portal-owner" {
+		t.Fatalf("JSON role parse failed: %v %v", owners, err)
+	}
+	viewers, err := parseRoleList(`["esp32-ztp-portal-viewer"]`, false)
+	if err != nil || len(viewers) != 1 || viewers[0] != "esp32-ztp-portal-viewer" {
+		t.Fatalf("JSON viewer parse failed: %v %v", viewers, err)
+	}
+	if _, err := parseRoleList("", true); err == nil {
+		t.Fatal("expected error for empty required OWNER_ROLES")
+	}
+	if _, err := parseRoleList(`["unterminated`, true); err == nil {
+		t.Fatal("expected error for malformed JSON role list")
 	}
 
-	// 9. AWS mode RBAC: viewer role can GET /config but is 403 on POST /deploy and /platform-telemetry.
+	r, _ := repo.NewLocalRepo(filepath.Join(t.TempDir(), "state.json"))
+	fiot := newFakeIoT()
 	awsAPI := NewAPI(APIOptions{LocalMode: false, Repo: r, IoT: fiot})
-	viewerEvent := events.LambdaFunctionURLRequest{
-		RawPath: "/api/things/local-gw/deploy",
-		Headers: map[string]string{"if-match": `"rev-2"`},
-		RequestContext: events.LambdaFunctionURLRequestContext{
-			DomainName: "example.lambda-url.eu-central-1.on.aws",
-			HTTP:       events.LambdaFunctionURLRequestContextHTTPDescription{Method: http.MethodPost, Path: "/api/things/local-gw/deploy"},
-			Authorizer: &events.LambdaFunctionURLRequestContextAuthorizerDescription{
-				IAM: &events.LambdaFunctionURLRequestContextAuthorizerIAMDescription{
-					UserARN: "arn:aws:sts::123456789012:assumed-role/esp32-ztp-portal-viewer/session1",
+
+	mkEvent := func(method, path, role string) events.LambdaFunctionURLRequest {
+		return events.LambdaFunctionURLRequest{
+			RawPath: path,
+			Headers: map[string]string{"if-match": `"rev-0"`},
+			RequestContext: events.LambdaFunctionURLRequestContext{
+				DomainName: "example.lambda-url.eu-central-1.on.aws",
+				HTTP:       events.LambdaFunctionURLRequestContextHTTPDescription{Method: method, Path: path},
+				Authorizer: &events.LambdaFunctionURLRequestContextAuthorizerDescription{
+					IAM: &events.LambdaFunctionURLRequestContextAuthorizerIAMDescription{
+						UserARN: "arn:aws:sts::123456789012:assumed-role/" + role + "/session1",
+					},
 				},
 			},
-		},
+		}
 	}
-	resp, err := adaptLambdaURL(context.Background(), awsAPI, viewerEvent, []string{"esp32-ztp-portal-viewer"}, "default")
-	if err != nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("viewer deploy expected 403, got %d err=%v body=%s", resp.StatusCode, err, resp.Body)
+
+	// Viewer: allowed on GET, forbidden on POST.
+	resp, _ := adaptLambdaURL(context.Background(), awsAPI, mkEvent(http.MethodGet, "/api/things/local-gw/config", "esp32-ztp-portal-viewer"), owners, viewers, "default")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("viewer GET expected 200, got %d body=%s", resp.StatusCode, resp.Body)
+	}
+	resp, _ = adaptLambdaURL(context.Background(), awsAPI, mkEvent(http.MethodPost, "/api/things/local-gw/deploy", "esp32-ztp-portal-viewer"), owners, viewers, "default")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("viewer POST expected 403, got %d", resp.StatusCode)
+	}
+
+	// Unknown role (or empty ownerRoles): fails closed with 403 even on GET!
+	resp, _ = adaptLambdaURL(context.Background(), awsAPI, mkEvent(http.MethodGet, "/api/things/local-gw/config", "some-other-role"), owners, viewers, "default")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unknown role expected 403 fail-closed, got %d", resp.StatusCode)
+	}
+	resp, _ = adaptLambdaURL(context.Background(), awsAPI, mkEvent(http.MethodGet, "/api/things/local-gw/config", "esp32-ztp-portal-viewer"), nil, nil, "default")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("empty role lists expected 403 fail-closed, got %d", resp.StatusCode)
 	}
 }

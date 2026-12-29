@@ -186,16 +186,18 @@ type WireCfgRef struct {
 }
 
 // WireInstanceSettings matches gateway_core::settings::InstanceSettings.
+// NSURI is a pointer without omitempty so clearing it emits `"ns_uri": null`,
+// which deletes the key during AWS IoT UpdateThingShadow merges.
 type WireInstanceSettings struct {
-	Endpoint         string `json:"endpoint"`
-	NS               uint16 `json:"ns"`
-	NSURI            string `json:"ns_uri,omitempty"`
-	IDType           string `json:"id_type"`
-	SecMode          string `json:"sec_mode"`
-	SecPolicy        string `json:"sec_policy"`
-	SessionTimeoutMs uint32 `json:"session_timeout_ms"`
-	KeepaliveMs      uint32 `json:"keepalive_ms"`
-	PublishMs        uint32 `json:"publish_ms"`
+	Endpoint         string  `json:"endpoint"`
+	NS               uint16  `json:"ns"`
+	NSURI            *string `json:"ns_uri"`
+	IDType           string  `json:"id_type"`
+	SecMode          string  `json:"sec_mode"`
+	SecPolicy        string  `json:"sec_policy"`
+	SessionTimeoutMs uint32  `json:"session_timeout_ms"`
+	KeepaliveMs      uint32  `json:"keepalive_ms"`
+	PublishMs        uint32  `json:"publish_ms"`
 }
 
 // WireTelemetrySettings matches gateway_core::settings::TelemetrySettings.
@@ -811,12 +813,18 @@ func Compile(cfg GatewayConfig, bundleVersion uint32, limits DeviceLimits) (Comp
 	digest := hex.EncodeToString(sum[:])
 	bTopic := BundleTopic(cfg.Thing, bundleVersion)
 
+	var nsURIPtr *string
+	if strings.TrimSpace(cfg.Instance.NSURI) != "" {
+		v := strings.TrimSpace(cfg.Instance.NSURI)
+		nsURIPtr = &v
+	}
+
 	desired := WireDesiredSettings{
 		Enabled: true,
 		Instance: WireInstanceSettings{
 			Endpoint:         cfg.Instance.Endpoint,
 			NS:               cfg.Instance.NS,
-			NSURI:            cfg.Instance.NSURI,
+			NSURI:            nsURIPtr,
 			IDType:           cfg.Instance.IDType,
 			SecMode:          SecurityNone,
 			SecPolicy:        SecurityNone,

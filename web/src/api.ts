@@ -183,7 +183,14 @@ export class ApiClient {
   async browsePlc(
     thing: string,
     req: { endpoint: string; root?: string; max_depth?: number; max_nodes?: number; default_scan_ms?: number },
-  ): Promise<{ endpoint: string; count: number; tags: ImportRow[] }> {
+  ): Promise<{
+    endpoint: string;
+    count: number;
+    tags: ImportRow[];
+    truncated: boolean;
+    visited_nodes: number;
+    failed_nodes: number;
+  }> {
     return this.json(`/api/things/${encodeURIComponent(thing)}/browse`, {
       method: "POST",
       body: JSON.stringify(req),

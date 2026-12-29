@@ -100,3 +100,17 @@ func TestDecompressGzipRejectsZipBombAndNonGzip(t *testing.T) {
 		t.Fatal("expected oversized decompressed payload to fail")
 	}
 }
+
+type errAliases struct{}
+
+func (errAliases) GetAliases(_ context.Context, _, _ string) (map[uint32]string, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestDecodeGzipBatchPropagatesAliasLookupError(t *testing.T) {
+	dec := NewDecoder(errAliases{})
+	raw := []byte(`{"t":1753660800000,"v":1,"d":[[1,0,42.0]]}`)
+	if _, err := dec.DecodeGzipBatch(context.Background(), "default", "gw-1", gzipBytes(t, raw), 1753660800100); err == nil {
+		t.Fatal("expected DecodeGzipBatch to propagate alias lookup error")
+	}
+}

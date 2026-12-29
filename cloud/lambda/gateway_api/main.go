@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -60,6 +62,7 @@ func runLocal(listen, mqttURL, stateDir, defaultThing, browseBin string) {
 	mqttClient, err := iot.NewLocalMQTTClient(iot.LocalMQTTOptions{
 		BrokerURL:    mqttURL,
 		ArchiveDir:   filepath.Join(stateDir, "archives"),
+		ShadowFile:   filepath.Join(stateDir, "shadows.json"),
 		DefaultThing: defaultThing,
 		Decoder:      decoder,
 	})
@@ -112,7 +115,16 @@ func runLambda() {
 	excludedGroup := os.Getenv("EXCLUDED_GROUP")
 	telemetryBucket := os.Getenv("TELEMETRY_BUCKET")
 	allowedOrigin := os.Getenv("ALLOWED_ORIGIN")
-	viewerRoles := splitCSV(os.Getenv("VIEWER_ROLES"))
+	ownerRoles, err := parseRoleList(os.Getenv("OWNER_ROLES"), true)
+	if err != nil {
+		slog.Error("invalid OWNER_ROLES configuration", "err", err)
+		os.Exit(1)
+	}
+	viewerRoles, err := parseRoleList(os.Getenv("VIEWER_ROLES"), false)
+	if err != nil {
+		slog.Error("invalid VIEWER_ROLES configuration", "err", err)
+		os.Exit(1)
+	}
 	defaultTenant := envOr("DEFAULT_TENANT_ID", "default")
 
 	ddbRepo := repo.NewDynamoRepo(dynamodb.NewFromConfig(awsCfg), table)
@@ -133,7 +145,7 @@ func runLambda() {
 	})
 
 	lambda.Start(func(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
-		return adaptLambdaURL(ctx, api, req, viewerRoles, defaultTenant)
+		return adaptLambdaURL(ctx, api, req, ownerRoles, viewerRoles, defaultTenant)
 	})
 }
 
@@ -141,16 +153,26 @@ func adaptLambdaURL(
 	ctx context.Context,
 	api *API,
 	req events.LambdaFunctionURLRequest,
+	ownerRoles []string,
 	viewerRoles []string,
 	defaultTenant string,
 ) (events.LambdaFunctionURLResponse, error) {
-	caller := callerFromLambdaRequest(req, viewerRoles, defaultTenant)
-	if caller.UserARN == "" && req.RequestContext.HTTP.Method != http.MethodOptions {
-		return events.LambdaFunctionURLResponse{
-			StatusCode: http.StatusUnauthorized,
-			Headers:    map[string]string{"Content-Type": "application/json"},
-			Body:       `{"error":"unauthenticated caller"}`,
-		}, nil
+	caller := callerFromLambdaRequest(req, ownerRoles, viewerRoles, defaultTenant)
+	if req.RequestContext.HTTP.Method != http.MethodOptions {
+		if caller.UserARN == "" {
+			return events.LambdaFunctionURLResponse{
+				StatusCode: http.StatusUnauthorized,
+				Headers:    map[string]string{"Content-Type": "application/json"},
+				Body:       `{"error":"unauthenticated caller"}`,
+			}, nil
+		}
+		if caller.Role == "" {
+			return events.LambdaFunctionURLResponse{
+				StatusCode: http.StatusForbidden,
+				Headers:    map[string]string{"Content-Type": "application/json"},
+				Body:       `{"error":"caller role is not authorized"}`,
+			}, nil
+		}
 	}
 
 	var bodyBytes []byte
@@ -209,19 +231,65 @@ func adaptLambdaURL(
 	}, nil
 }
 
-func callerFromLambdaRequest(req events.LambdaFunctionURLRequest, viewerRoles []string, defaultTenant string) Caller {
+func callerFromLambdaRequest(req events.LambdaFunctionURLRequest, ownerRoles, viewerRoles []string, defaultTenant string) Caller {
 	c := Caller{TenantID: defaultTenant}
 	if req.RequestContext.Authorizer == nil || req.RequestContext.Authorizer.IAM == nil {
 		return c
 	}
 	c.UserARN = req.RequestContext.Authorizer.IAM.UserARN
 	roleName := assumedRoleName(c.UserARN)
-	if slices.Contains(viewerRoles, roleName) {
-		c.Role = "viewer"
-	} else if c.UserARN != "" {
+	if roleName == "" {
+		return c
+	}
+	switch {
+	case slices.Contains(ownerRoles, roleName):
 		c.Role = "owner"
+	case slices.Contains(viewerRoles, roleName):
+		c.Role = "viewer"
+	default:
+		// Fail closed: unknown roles receive no access.
+		c.Role = ""
 	}
 	return c
+}
+
+// parseRoleList accepts either the platform's JSON string array format
+// (`["esp32-ztp-portal-owner"]`) or comma-separated role names.
+func parseRoleList(raw string, required bool) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if required {
+			return nil, errors.New("role list is required")
+		}
+		return nil, nil
+	}
+	var roles []string
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &roles); err != nil {
+			return nil, fmt.Errorf("invalid JSON role array: %w", err)
+		}
+	} else {
+		if strings.ContainsAny(trimmed, `[]"'{}`) {
+			return nil, fmt.Errorf("malformed role list %q", trimmed)
+		}
+		for _, part := range strings.Split(trimmed, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				roles = append(roles, p)
+			}
+		}
+	}
+	cleaned := make([]string, 0, len(roles))
+	for _, r := range roles {
+		r = strings.TrimSpace(r)
+		if r == "" || strings.ContainsAny(r, `[]"'{}, `) {
+			return nil, fmt.Errorf("invalid IAM role name %q", r)
+		}
+		cleaned = append(cleaned, r)
+	}
+	if required && len(cleaned) == 0 {
+		return nil, errors.New("role list must contain at least one role")
+	}
+	return cleaned, nil
 }
 
 func assumedRoleName(userARN string) string {
@@ -246,15 +314,4 @@ func mustEnv(k string) string {
 		panic(fmt.Sprintf("required environment variable %s is unset", k))
 	}
 	return v
-}
-
-func splitCSV(s string) []string {
-	var out []string
-	for _, part := range strings.Split(s, ",") {
-		p := strings.TrimSpace(part)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }

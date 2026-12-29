@@ -1,7 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ApiClient } from "../api";
 import type { ArchiveObject, EnrichedRow, TagConfig, TelemetrySnapshot } from "../types";
 import { computeNumericStats, formatBytes, formatStatusHex } from "../utils";
+
+const MAX_ARCHIVE_FILES_PER_LOAD = 200;
+const ARCHIVE_FETCH_CONCURRENCY = 6;
 
 interface TelemetryPanelProps {
   api: ApiClient;
@@ -15,10 +18,23 @@ export function TelemetryPanel({ api, thing, tags, telemetry, onRefreshLive }: T
   const [tab, setTab] = useState<"live" | "history">("live");
   const [hoursBack, setHoursBack] = useState(2);
   const [archives, setArchives] = useState<ArchiveObject[]>([]);
+  const [loadedArchiveCount, setLoadedArchiveCount] = useState(0);
+  const [loadedSpan, setLoadedSpan] = useState<{ fromMs: number; toMs: number } | null>(null);
   const [historyRows, setHistoryRows] = useState<EnrichedRow[]>([]);
   const [selectedAlias, setSelectedAlias] = useState<string>("all");
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyErr, setHistoryErr] = useState<string | null>(null);
+
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current++;
+    };
+  }, []);
 
   const tagByAlias = useMemo(() => {
     const m = new Map<number, TagConfig>();
@@ -29,27 +45,58 @@ export function TelemetryPanel({ api, thing, tags, telemetry, onRefreshLive }: T
   }, [tags]);
 
   const loadHistory = async () => {
+    const seq = ++loadSeqRef.current;
     setLoadingHistory(true);
     setHistoryErr(null);
     try {
       const to = new Date();
       const from = new Date(to.getTime() - hoursBack * 3600_000);
       const { archives: list } = await api.listArchives(thing, from.toISOString(), to.toISOString());
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setArchives(list);
+
+      // Load newest files in the selected range with bounded concurrency.
+      const toLoad = list.length > MAX_ARCHIVE_FILES_PER_LOAD ? list.slice(-MAX_ARCHIVE_FILES_PER_LOAD) : list;
       const allRows: EnrichedRow[] = [];
-      // Decompress directly in the browser via DecompressionStream('gzip') (cap 20 files per fetch).
-      for (const obj of list.slice(-20)) {
-        const rows = await api.fetchAndGunzipArchive(obj.url);
-        for (const r of rows) {
-          if (r.thing === thing) allRows.push(r);
+      let nextIdx = 0;
+
+      const worker = async () => {
+        while (nextIdx < toLoad.length) {
+          if (!mountedRef.current || seq !== loadSeqRef.current) return;
+          const idx = nextIdx++;
+          const obj = toLoad[idx];
+          if (!obj) continue;
+          const rows = await api.fetchAndGunzipArchive(obj.url);
+          for (const r of rows) {
+            if (r.thing === thing) allRows.push(r);
+          }
         }
-      }
+      };
+
+      const workers = Array.from({ length: Math.min(ARCHIVE_FETCH_CONCURRENCY, Math.max(1, toLoad.length)) }, () => worker());
+      await Promise.all(workers);
+
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       allRows.sort((a, b) => a.ts_ms - b.ts_ms);
       setHistoryRows(allRows);
+      setLoadedArchiveCount(toLoad.length);
+      if (allRows.length > 0) {
+        const first = allRows[0];
+        const last = allRows[allRows.length - 1];
+        if (first && last) {
+          setLoadedSpan({ fromMs: first.ts_ms, toMs: last.ts_ms });
+        }
+      } else {
+        setLoadedSpan(null);
+      }
     } catch (e) {
-      setHistoryErr(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setHistoryErr(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setLoadingHistory(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoadingHistory(false);
+      }
     }
   };
 
@@ -90,6 +137,8 @@ export function TelemetryPanel({ api, thing, tags, telemetry, onRefreshLive }: T
       })
       .join(" ");
   }, [numericPoints]);
+
+  const truncatedHistory = archives.length > loadedArchiveCount && loadedArchiveCount > 0;
 
   return (
     <section className="card">
@@ -244,6 +293,16 @@ export function TelemetryPanel({ api, thing, tags, telemetry, onRefreshLive }: T
           </p>
           {historyErr && <div className="banner banner-error">{historyErr}</div>}
 
+          {truncatedHistory && (
+            <div className="banner banner-warn">
+              Loaded the newest {loadedArchiveCount} of {archives.length} archive files in the selected range (capped at{" "}
+              {MAX_ARCHIVE_FILES_PER_LOAD} files per browser fetch).
+              {loadedSpan
+                ? ` Covered window: ${new Date(loadedSpan.fromMs).toISOString()} to ${new Date(loadedSpan.toMs).toISOString()}.`
+                : ""}
+            </div>
+          )}
+
           <div className="toolbar">
             <label className="inline-check">
               <span>Filter Tag:</span>
@@ -259,7 +318,11 @@ export function TelemetryPanel({ api, thing, tags, telemetry, onRefreshLive }: T
               </select>
             </label>
             <span className="muted">
-              {archives.length} archive files ({formatBytes(archives.reduce((acc, a) => acc + a.size, 0))})
+              Loaded {loadedArchiveCount} / {archives.length} archive files (
+              {formatBytes(archives.reduce((acc, a) => acc + a.size, 0))})
+              {loadedSpan
+                ? ` · ${new Date(loadedSpan.fromMs).toISOString().slice(11, 19)}Z–${new Date(loadedSpan.toMs).toISOString().slice(11, 19)}Z`
+                : ""}
             </span>
           </div>
 

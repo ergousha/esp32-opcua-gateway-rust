@@ -13,11 +13,19 @@ interface ImportModalProps {
   onApplied: (newEtag: string, deployImmediately: boolean) => void;
 }
 
+interface BrowseWarning {
+  truncated: boolean;
+  visitedNodes: number;
+  failedNodes: number;
+}
+
 export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, onApplied }: ImportModalProps) {
   const [rawText, setRawText] = useState("");
   const [format, setFormat] = useState<"csv" | "json" | "">("");
-  const [importMode, setImportMode] = useState<"merge" | "replace">("replace");
+  const [importMode, setImportMode] = useState<"merge" | "replace">("merge");
   const [browseEndpoint, setBrowseEndpoint] = useState(defaultEndpoint || "opc.tcp://opcua-test-server:4855/ergousha/test");
+  const [browseWarning, setBrowseWarning] = useState<BrowseWarning | null>(null);
+  const [confirmIncompleteReplace, setConfirmIncompleteReplace] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImportResult | null>(null);
@@ -33,6 +41,7 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
       const res = await api.importDryRun(thing, text, fmt, m);
       setPreview(res);
     } catch (e) {
+      setPreview(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -45,18 +54,35 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
     const fmt = file.name.toLowerCase().endsWith(".json") ? "json" : "csv";
     setRawText(text);
     setFormat(fmt);
+    setBrowseWarning(null);
+    setConfirmIncompleteReplace(false);
+    setPreview(null);
     await runDryRun(text, fmt, importMode);
   };
 
   const handleBrowse = async () => {
     setBusy(true);
     setError(null);
+    setPreview(null);
+    setConfirmIncompleteReplace(false);
     try {
       const res = await api.browsePlc(thing, { endpoint: browseEndpoint, default_scan_ms: 1000 });
+      const incomplete = res.truncated || res.failed_nodes > 0;
+      const nextMode = incomplete ? "merge" : importMode;
+      if (incomplete) {
+        setImportMode("merge");
+        setBrowseWarning({
+          truncated: res.truncated,
+          visitedNodes: res.visited_nodes,
+          failedNodes: res.failed_nodes,
+        });
+      } else {
+        setBrowseWarning(null);
+      }
       const jsonText = JSON.stringify(res.tags, null, 2);
       setRawText(jsonText);
       setFormat("json");
-      const dry = await api.importDryRun(thing, jsonText, "json", importMode);
+      const dry = await api.importDryRun(thing, jsonText, "json", nextMode);
       setPreview(dry);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -79,6 +105,7 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
   };
 
   const hasErrors = (preview?.errors?.length ?? 0) > 0;
+  const blockedByIncompleteBrowse = browseWarning !== null && importMode === "replace" && !confirmIncompleteReplace;
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Import or Browse Tags">
@@ -96,7 +123,7 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
               type="text"
               value={browseEndpoint}
               onChange={(e) => setBrowseEndpoint(e.target.value)}
-              placeholder="opc.tcp://opcua-test-server:4855"
+              placeholder="opc.tcp://opcua-test-server:4855/ergousha/test"
             />
             <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={handleBrowse}>
               {busy ? "Browsing..." : "Browse Local PLC"}
@@ -104,11 +131,40 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
           </div>
         )}
 
+        {browseWarning && (
+          <div className="banner banner-warn" role="alert">
+            <div>
+              <strong>Incomplete PLC browse:</strong> visited {browseWarning.visitedNodes} nodes
+              {browseWarning.truncated ? ", truncated at max_nodes limit" : ""}
+              {browseWarning.failedNodes > 0 ? `, ${browseWarning.failedNodes} node(s) failed to browse` : ""}. Mode switched to{" "}
+              <strong>Merge</strong> to avoid deleting tags under unbrowsed folders.
+              {importMode === "replace" && (
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    checked={confirmIncompleteReplace}
+                    onChange={(e) => setConfirmIncompleteReplace(e.target.checked)}
+                  />
+                  I understand Replace may remove tags omitted from this incomplete browse
+                </label>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="toolbar">
           <input type="file" accept=".csv,.json,text/csv,application/json" onChange={(e) => handleFile(e.target.files?.[0])} />
-          <select value={importMode} onChange={(e) => setImportMode(e.target.value as "merge" | "replace")}>
+          <select
+            value={importMode}
+            onChange={(e) => {
+              const nextMode = e.target.value as "merge" | "replace";
+              setImportMode(nextMode);
+              // Invalidate stale preview whenever mode changes so operator must re-validate.
+              setPreview(null);
+            }}
+          >
+            <option value="merge">Merge into existing tags (preserve untouched tags)</option>
             <option value="replace">Replace tag list (preserve matching UUIDs/addresses)</option>
-            <option value="merge">Merge into existing tags</option>
           </select>
           <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => runDryRun()}>
             Validate Preview
@@ -123,6 +179,10 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
           onChange={(e) => {
             setRawText(e.target.value);
             setFormat("");
+            setBrowseWarning(null);
+            setConfirmIncompleteReplace(false);
+            // Invalidate stale preview whenever text changes.
+            setPreview(null);
           }}
         />
 
@@ -150,13 +210,17 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
                 </strong>
               </div>
               <div className="kpi">
+                <span className="kpi-label">Removed Tags</span>
+                <strong>{preview.removed_tags}</strong>
+              </div>
+              <div className="kpi">
                 <span className="kpi-label">Scan Subscriptions</span>
                 <strong>{preview.distinct_scan_rates}</strong>
               </div>
               <div className="kpi">
                 <span className="kpi-label">Est. Firehose Units</span>
                 <strong>
-                  {preview.cost_estimate.firehose_units_per_batch}× 5KB ({preview.cost_estimate.est_batches_per_min}/min)
+                  {preview.cost_estimate.firehose_units_per_batch}&times; 5KB ({preview.cost_estimate.est_batches_per_min}/min)
                 </strong>
               </div>
             </div>
@@ -193,7 +257,7 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={busy || !preview || hasErrors}
+            disabled={busy || !preview || hasErrors || blockedByIncompleteBrowse}
             onClick={() => handleApply(false)}
           >
             Save Draft
@@ -201,7 +265,7 @@ export function ImportModal({ api, thing, mode, defaultEndpoint, etag, onClose, 
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy || !preview || hasErrors}
+            disabled={busy || !preview || hasErrors || blockedByIncompleteBrowse}
             onClick={() => handleApply(true)}
           >
             Save &amp; Deploy

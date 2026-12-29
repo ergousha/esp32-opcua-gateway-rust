@@ -14,14 +14,32 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awsiot "github.com/aws/aws-sdk-go-v2/service/iot"
 	"github.com/aws/aws-sdk-go-v2/service/iotdataplane"
 	iotdatatypes "github.com/aws/aws-sdk-go-v2/service/iotdataplane/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/ergousha/esp32-opcua-gateway-rust/cloud/internal/compiler"
 	"github.com/ergousha/esp32-opcua-gateway-rust/cloud/internal/ingest"
 )
+
+const (
+	maxS3ListPages = 50
+	maxArchiveKeys = 500
+)
+
+// S3TelemetryAPI is the minimal S3 subset needed for telemetry reads & listings.
+type S3TelemetryAPI interface {
+	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+}
+
+// S3PresignAPI is the minimal S3 presign subset needed for archive URLs.
+type S3PresignAPI interface {
+	PresignGetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.PresignOptions)) (*v4.PresignedHTTPRequest, error)
+}
 
 var thingNamePattern = regexp.MustCompile(`^[A-Za-z0-9_:-]{1,128}$`)
 
@@ -29,8 +47,8 @@ var thingNamePattern = regexp.MustCompile(`^[A-Za-z0-9_:-]{1,128}$`)
 type AWSClientOptions struct {
 	IoT             *awsiot.Client
 	IoTData         *iotdataplane.Client
-	S3              *s3.Client
-	S3Presign       *s3.PresignClient
+	S3              S3TelemetryAPI
+	S3Presign       S3PresignAPI
 	FleetGroup      string
 	ExcludedGroup   string
 	TelemetryBucket string
@@ -40,8 +58,8 @@ type AWSClientOptions struct {
 type AWSIoTClient struct {
 	iot             *awsiot.Client
 	iotData         *iotdataplane.Client
-	s3              *s3.Client
-	presign         *s3.PresignClient
+	s3              S3TelemetryAPI
+	presign         S3PresignAPI
 	fleetGroup      string
 	excludedGroup   string
 	telemetryBucket string
@@ -50,8 +68,10 @@ type AWSIoTClient struct {
 // NewAWSIoTClient constructs an AWS-backed Client.
 func NewAWSIoTClient(opts AWSClientOptions) *AWSIoTClient {
 	presign := opts.S3Presign
-	if presign == nil && opts.S3 != nil {
-		presign = s3.NewPresignClient(opts.S3)
+	if presign == nil {
+		if concrete, ok := opts.S3.(*s3.Client); ok && concrete != nil {
+			presign = s3.NewPresignClient(concrete)
+		}
 	}
 	return &AWSIoTClient{
 		iot:             opts.IoT,
@@ -237,23 +257,35 @@ func (a *AWSIoTClient) GetTelemetry(ctx context.Context, thing string, limit int
 		return snap, nil
 	}
 
-	// Anchor StartAfter to 1 hour ago so we scan only the newest UTC hour partitions.
+	// Anchor StartAfter to 1 hour ago and paginate to the newest object so
+	// > 100 objects in the recent window never pin GetTelemetry to stale keys.
 	anchor := time.Now().UTC().Add(-time.Hour)
 	startAfter := fmt.Sprintf("telemetry/dt=%s/hr=%02d/", anchor.Format("2006-01-02"), anchor.Hour())
-	out, err := a.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-		Bucket:     aws.String(a.telemetryBucket),
-		Prefix:     aws.String("telemetry/"),
-		StartAfter: aws.String(startAfter),
-		MaxKeys:    aws.Int32(100),
-	})
-	if err != nil {
-		return snap, fmt.Errorf("listing telemetry objects: %w", err)
+	var latest *s3types.Object
+	var token *string
+	for pageNum := 0; pageNum < maxS3ListPages; pageNum++ {
+		out, err := a.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            aws.String(a.telemetryBucket),
+			Prefix:            aws.String("telemetry/"),
+			StartAfter:        aws.String(startAfter),
+			ContinuationToken: token,
+			MaxKeys:           aws.Int32(1000),
+		})
+		if err != nil {
+			return snap, fmt.Errorf("listing telemetry objects: %w", err)
+		}
+		if len(out.Contents) > 0 {
+			last := out.Contents[len(out.Contents)-1]
+			latest = &last
+		}
+		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
+			break
+		}
+		token = out.NextContinuationToken
 	}
-	if len(out.Contents) == 0 {
+	if latest == nil {
 		return snap, nil
 	}
-
-	latest := out.Contents[len(out.Contents)-1]
 	key := aws.ToString(latest.Key)
 	snap.SourceKey = key
 
@@ -313,22 +345,43 @@ func (a *AWSIoTClient) ListArchives(ctx context.Context, _ string, from, to time
 	startAfter := fmt.Sprintf("telemetry/dt=%s/hr=%02d/", from.UTC().Format("2006-01-02"), from.UTC().Hour())
 	endKey := fmt.Sprintf("telemetry/dt=%s/hr=%02d/~", to.UTC().Format("2006-01-02"), to.UTC().Hour())
 
-	out, err := a.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-		Bucket:     aws.String(a.telemetryBucket),
-		Prefix:     aws.String("telemetry/"),
-		StartAfter: aws.String(startAfter),
-		MaxKeys:    aws.Int32(100),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("listing archives: %w", err)
-	}
-
-	archives := make([]ArchiveObject, 0, len(out.Contents))
-	for _, obj := range out.Contents {
-		key := aws.ToString(obj.Key)
-		if key > endKey {
+	// Paginate until endKey (or end of listing) and keep the newest keys if
+	// capped so "Last 24 hours" always includes the most recent partitions.
+	var matched []s3types.Object
+	var token *string
+	for pageNum := 0; pageNum < maxS3ListPages; pageNum++ {
+		out, err := a.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            aws.String(a.telemetryBucket),
+			Prefix:            aws.String("telemetry/"),
+			StartAfter:        aws.String(startAfter),
+			ContinuationToken: token,
+			MaxKeys:           aws.Int32(1000),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("listing archives: %w", err)
+		}
+		reachedEnd := false
+		for _, obj := range out.Contents {
+			key := aws.ToString(obj.Key)
+			if key > endKey {
+				reachedEnd = true
+				break
+			}
+			matched = append(matched, obj)
+		}
+		if reachedEnd || !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
 			break
 		}
+		token = out.NextContinuationToken
+	}
+
+	if len(matched) > maxArchiveKeys {
+		matched = matched[len(matched)-maxArchiveKeys:]
+	}
+
+	archives := make([]ArchiveObject, 0, len(matched))
+	for _, obj := range matched {
+		key := aws.ToString(obj.Key)
 		signed, err := a.presign.PresignGetObject(ctx, &s3.GetObjectInput{
 			Bucket: aws.String(a.telemetryBucket),
 			Key:    aws.String(key),

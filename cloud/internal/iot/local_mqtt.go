@@ -29,11 +29,11 @@ const (
 )
 
 type localShadowDoc struct {
-	Desired         json.RawMessage
-	Reported        *ReportedShadow
-	Version         uint64
-	PlatformEnabled bool
-	PlatformVersion uint64
+	Desired         json.RawMessage `json:"desired,omitempty"`
+	Reported        *ReportedShadow `json:"reported,omitempty"`
+	Version         uint64          `json:"version"`
+	PlatformEnabled bool            `json:"platform_enabled"`
+	PlatformVersion uint64          `json:"platform_version"`
 }
 
 type localTelemetryBuf struct {
@@ -52,6 +52,7 @@ type LocalMQTTClient struct {
 	client     mqtt.Client
 	decoder    *ingest.Decoder
 	archiveDir string
+	shadowFile string
 	tenantID   string
 
 	mu           sync.RWMutex
@@ -66,6 +67,7 @@ type LocalMQTTOptions struct {
 	BrokerURL    string
 	ClientID     string
 	ArchiveDir   string
+	ShadowFile   string
 	TenantID     string
 	DefaultThing string
 	Decoder      *ingest.Decoder
@@ -88,11 +90,15 @@ func NewLocalMQTTClient(opts LocalMQTTOptions) (*LocalMQTTClient, error) {
 	c := &LocalMQTTClient{
 		decoder:      opts.Decoder,
 		archiveDir:   opts.ArchiveDir,
+		shadowFile:   opts.ShadowFile,
 		tenantID:     opts.TenantID,
 		shadows:      make(map[string]*localShadowDoc),
 		telemetry:    make(map[string]*localTelemetryBuf),
 		publishedVer: make(map[string]map[uint32]struct{}),
 		knownThings:  make(map[string]struct{}),
+	}
+	if err := c.loadShadows(); err != nil {
+		return nil, fmt.Errorf("loading persisted local shadows: %w", err)
 	}
 	if opts.DefaultThing != "" {
 		c.knownThings[opts.DefaultThing] = struct{}{}
@@ -268,6 +274,9 @@ func (c *LocalMQTTClient) handleOpcuaUpdate(thing string, payload []byte) {
 	}
 	doc.Version++
 	ver := doc.Version
+	if len(deltaDesired) > 0 {
+		c.persistShadowsLocked()
+	}
 	c.mu.Unlock()
 
 	acc, _ := json.Marshal(map[string]any{
@@ -517,8 +526,12 @@ func (c *LocalMQTTClient) UpdateDesired(_ context.Context, thing string, desired
 	doc.Desired = rawDesired
 	doc.Version++
 	ver := doc.Version
+	c.persistShadowsLocked()
 	c.mu.Unlock()
 
+	if c.client == nil {
+		return nil
+	}
 	delta, _ := json.Marshal(map[string]any{
 		"state":     json.RawMessage(rawDesired),
 		"version":   ver,
@@ -538,8 +551,12 @@ func (c *LocalMQTTClient) SetLocalPlatformTelemetry(_ context.Context, thing str
 	doc.PlatformEnabled = enabled
 	doc.PlatformVersion++
 	ver := doc.PlatformVersion
+	c.persistShadowsLocked()
 	c.mu.Unlock()
 
+	if c.client == nil {
+		return nil
+	}
 	delta, _ := json.Marshal(map[string]any{
 		"state": map[string]any{
 			"telemetry": map[string]any{"enabled": enabled},
@@ -552,6 +569,57 @@ func (c *LocalMQTTClient) SetLocalPlatformTelemetry(_ context.Context, thing str
 		return errors.New("timeout publishing platform shadow delta")
 	}
 	return tok.Error()
+}
+
+func (c *LocalMQTTClient) loadShadows() error {
+	if c.shadowFile == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(c.shadowFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var saved map[string]*localShadowDoc
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		return err
+	}
+	for thing, doc := range saved {
+		if doc == nil {
+			continue
+		}
+		c.shadows[thing] = doc
+		c.knownThings[thing] = struct{}{}
+	}
+	return nil
+}
+
+func (c *LocalMQTTClient) persistShadowsLocked() {
+	if c.shadowFile == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(c.shadowFile), 0o755); err != nil {
+		slog.Warn("creating shadow state dir failed", "err", err)
+		return
+	}
+	raw, err := json.Marshal(c.shadows)
+	if err != nil {
+		slog.Warn("marshaling local shadows failed", "err", err)
+		return
+	}
+	tmp := c.shadowFile + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		slog.Warn("writing local shadows failed", "err", err)
+		return
+	}
+	if err := os.Rename(tmp, c.shadowFile); err != nil {
+		slog.Warn("renaming local shadows failed", "err", err)
+	}
 }
 
 // GetTelemetry returns recent enriched rows and compression/throughput stats from local ingest.

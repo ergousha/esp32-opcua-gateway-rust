@@ -72,3 +72,44 @@ func TestLocalTelemetryHandleAndArchiveRoundTrip(t *testing.T) {
 		t.Fatalf("v3 should prune v1, got %v", p)
 	}
 }
+
+func TestLocalShadowPersistsDesiredAcrossRestart(t *testing.T) {
+	shadowFile := t.TempDir() + "/shadows.json"
+	cli1 := &LocalMQTTClient{
+		shadowFile:   shadowFile,
+		tenantID:     "default",
+		shadows:      make(map[string]*localShadowDoc),
+		telemetry:    make(map[string]*localTelemetryBuf),
+		publishedVer: make(map[string]map[uint32]struct{}),
+		knownThings:  make(map[string]struct{}),
+	}
+	if err := cli1.UpdateDesired(context.Background(), "local-gw", map[string]any{"enabled": false}); err != nil {
+		t.Fatalf("UpdateDesired: %v", err)
+	}
+	if err := cli1.SetLocalPlatformTelemetry(context.Background(), "local-gw", false); err != nil {
+		t.Fatalf("SetLocalPlatformTelemetry: %v", err)
+	}
+
+	// Simulate gateway-api restart with fresh in-memory state loading from shadowFile.
+	cli2 := &LocalMQTTClient{
+		shadowFile:   shadowFile,
+		tenantID:     "default",
+		shadows:      make(map[string]*localShadowDoc),
+		telemetry:    make(map[string]*localTelemetryBuf),
+		publishedVer: make(map[string]map[uint32]struct{}),
+		knownThings:  make(map[string]struct{}),
+	}
+	if err := cli2.loadShadows(); err != nil {
+		t.Fatalf("loadShadows: %v", err)
+	}
+	st, err := cli2.GetShadow(context.Background(), "local-gw")
+	if err != nil {
+		t.Fatalf("GetShadow: %v", err)
+	}
+	if string(st.Desired) != `{"enabled":false}` {
+		t.Fatalf("desired shadow not restored across restart: %s", string(st.Desired))
+	}
+	if st.PlatformTelemetryEnabled == nil || *st.PlatformTelemetryEnabled {
+		t.Fatalf("platform telemetry flag not restored: %v", st.PlatformTelemetryEnabled)
+	}
+}

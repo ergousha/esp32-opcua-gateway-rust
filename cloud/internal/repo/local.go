@@ -127,10 +127,22 @@ func (r *LocalRepo) SaveCurrent(_ context.Context, cfg compiler.GatewayConfig, e
 		return StoredConfig{}, fmt.Errorf("%w: expected rev-%d, current is rev-%d", ErrRevisionConflict, *expectedRev, curRev)
 	}
 
-	// Never let NextAlias regress below any historically allocated alias.
-	for alias := range st.Aliases {
+	// Enforce append-only ALIASES immutability before mutating anything.
+	uuidToAlias := make(map[string]uint32, len(st.Aliases))
+	for alias, uuid := range st.Aliases {
+		uuidToAlias[uuid] = alias
 		if alias >= cfg.NextAlias {
 			cfg.NextAlias = alias + 1
+		}
+	}
+	for _, t := range cfg.Tags {
+		if t.Alias > 0 && t.TagUUID != "" {
+			if existingUUID, ok := st.Aliases[t.Alias]; ok && existingUUID != t.TagUUID {
+				return StoredConfig{}, fmt.Errorf("%w: alias %d is already permanently mapped to %s", ErrAliasConflict, t.Alias, existingUUID)
+			}
+			if existingAlias, ok := uuidToAlias[t.TagUUID]; ok && existingAlias != t.Alias {
+				return StoredConfig{}, fmt.Errorf("%w: tag_uuid %s is already permanently mapped to alias %d", ErrAliasConflict, t.TagUUID, existingAlias)
+			}
 		}
 	}
 	for _, t := range cfg.Tags {

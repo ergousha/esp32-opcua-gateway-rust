@@ -23,6 +23,9 @@ const MaxVersionSnapshots = 10
 // ErrRevisionConflict indicates an optimistic-concurrency (If-Match / ETag) mismatch.
 var ErrRevisionConflict = errors.New("revision conflict")
 
+// ErrAliasConflict indicates an attempt to reassign an existing immutable wire alias.
+var ErrAliasConflict = errors.New("alias conflict")
+
 // ErrNotFound indicates a requested record does not exist.
 var ErrNotFound = errors.New("not found")
 

@@ -48,9 +48,10 @@ pub struct ConfigPlane {
     applied_version: u32,
     /// Pending transition for the main loop to rebuild or drop its publisher.
     pending_update: Option<ConfigUpdate>,
-    /// True when a `shadow/get` request failed (e.g. publish limiter full) and
-    /// needs to be retried on a subsequent `report()` tick.
-    pending_get: bool,
+    /// When `Some(min_ver)`, a `shadow/get` request failed (e.g. publish
+    /// limiter full) and must be retried until a `get/accepted` document with
+    /// `version >= min_ver` arrives (`Some(0)` covers an initial `start()` get).
+    pending_get_min_version: Option<u64>,
     last_get_error_ms: Option<i64>,
     last_report_ms: Option<i64>,
     last_reported_state: Option<ReportedSignature>,
@@ -75,7 +76,7 @@ impl ConfigPlane {
             subscribed_bundle_topic: None,
             applied_version: 0,
             pending_update: None,
-            pending_get: false,
+            pending_get_min_version: None,
             last_get_error_ms: None,
             last_report_ms: None,
             last_reported_state: None,
@@ -105,11 +106,15 @@ impl ConfigPlane {
         }
         match client.publish(&self.topics.get, QOS1, false, b"") {
             Ok(()) => {
-                self.pending_get = false;
+                // Only clear an unversioned start retry; preserve any higher
+                // delta version requirement until get/accepted confirms it.
+                if self.pending_get_min_version == Some(0) {
+                    self.pending_get_min_version = None;
+                }
                 log::info!("requested {}", self.topics.get);
             }
             Err(e) => {
-                self.pending_get = true;
+                self.pending_get_min_version = Some(self.pending_get_min_version.unwrap_or(0));
                 log::warn!("initial {} publish deferred: {e:#}", self.topics.get);
             }
         }
@@ -154,24 +159,26 @@ impl ConfigPlane {
         store: &mut impl ConfigStore,
     ) {
         if topic == self.topics.get_accepted {
-            self.pending_get = false;
-            self.last_get_error_ms = None;
             self.on_desired(payload, client, store);
         } else if topic == self.topics.get_rejected {
-            self.pending_get = false;
-            self.last_get_error_ms = None;
+            if self.pending_get_min_version == Some(0) {
+                self.pending_get_min_version = None;
+                self.last_get_error_ms = None;
+            }
             let err = shadow::parse_rejected(payload);
             log::warn!("shadow get rejected: {err}");
         } else if topic == self.topics.update_delta {
             match shadow::is_relevant_delta(payload) {
                 Ok((version, true)) => {
                     log::info!("shadow delta v{version}; re-reading the document");
+                    let min_ver = self.pending_get_min_version.unwrap_or(0).max(version);
                     if let Err(e) = client.publish(&self.topics.get, QOS1, false, b"") {
                         log::warn!("shadow get after delta v{version} deferred: {e:#}");
-                        self.pending_get = true;
+                        self.pending_get_min_version = Some(min_ver);
                         self.last_get_error_ms = None;
-                    } else {
-                        self.pending_get = false;
+                    } else if self.pending_get_min_version.is_some() {
+                        // A retry was already pending; keep waiting until get/accepted >= min_ver.
+                        self.pending_get_min_version = Some(min_ver);
                     }
                 }
                 Ok((_, false)) => {}
@@ -201,6 +208,13 @@ impl ConfigPlane {
                 return;
             }
         };
+
+        if let Some(min_ver) = self.pending_get_min_version {
+            if doc.version >= min_ver {
+                self.pending_get_min_version = None;
+                self.last_get_error_ms = None;
+            }
+        }
 
         if let Err(e) = doc.settings.validate_with_limits(self.limits) {
             log::error!("shadow v{} rejected: {e}", doc.version);
@@ -352,15 +366,17 @@ impl ConfigPlane {
     /// [`ERROR_REPORT_INTERVAL_MS`] (30 min), and transitions to `Running` or
     /// `Idle` (or any changed error/version/counts) report immediately.
     pub fn report(&mut self, client: &mut impl MqttTransport, now_ms: i64) {
-        if self.pending_get {
+        if self.pending_get_min_version.is_some() {
             let retry_due = self
                 .last_get_error_ms
                 .is_none_or(|t| now_ms.saturating_sub(t) >= REPORT_ERROR_BACKOFF_MS);
             if retry_due {
                 match client.publish(&self.topics.get, QOS1, false, b"") {
                     Ok(()) => {
-                        self.pending_get = false;
-                        self.last_get_error_ms = None;
+                        // Record the publish time so we do not re-publish every
+                        // tick while waiting for `get/accepted` to satisfy
+                        // `pending_get_min_version`.
+                        self.last_get_error_ms = Some(now_ms);
                         log::info!("retried {}", self.topics.get);
                     }
                     Err(e) => {
@@ -832,11 +848,31 @@ mod tests {
         plane.report(&mut mqtt, 3_000);
         assert_eq!(mqtt.gets, 2);
 
-        // Once limiter frees up, retry succeeds and clears pending_get.
+        // Once limiter frees up, retry succeeds; an older get/accepted (v4 < v5)
+        // must NOT cancel the pending retry, whereas v5 clears it.
         mqtt.fail_get = false;
         plane.report(&mut mqtt, 6_000);
         assert_eq!(mqtt.gets, 3);
+
+        // Stale get/accepted v4 arrives (older than delta v5) -> retry remains armed.
+        let get_accepted = plane.topics().get_accepted.clone();
+        plane.handle(
+            &get_accepted,
+            br#"{"version":4,"state":{"desired":{"enabled":false}}}"#,
+            &mut mqtt,
+            &mut store,
+        );
         plane.report(&mut mqtt, 12_000);
-        assert_eq!(mqtt.gets, 3);
+        assert_eq!(mqtt.gets, 4);
+
+        // Authoritative get/accepted v5 arrives -> cancels pending retry.
+        plane.handle(
+            &get_accepted,
+            br#"{"version":5,"state":{"desired":{"enabled":false}}}"#,
+            &mut mqtt,
+            &mut store,
+        );
+        plane.report(&mut mqtt, 18_000);
+        assert_eq!(mqtt.gets, 4);
     }
 }

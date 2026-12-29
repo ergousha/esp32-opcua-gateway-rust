@@ -209,22 +209,21 @@ if ! python3 -c "import json; d=json.load(open('$TMP_DIR/tel1.json')); assert d[
   exit 1
 fi
 
-# Verify local .ndjson.gz archive download + gunzip parity (zero-server analytics path)
-curl -fsS "$API_URL/api/things/$THING/telemetry/archives" -o "$TMP_DIR/archives.json"
-python3 - "$TMP_DIR/archives.json" "$API_URL" <<'PY'
+# Verify local .ndjson.gz archive download + gunzip parity via BOTH direct API and nginx proxy (:3000 keeps port in URL)
+curl -fsS "$WEB_URL/api/things/$THING/telemetry/archives" -o "$TMP_DIR/archives.json"
+python3 - "$TMP_DIR/archives.json" "$WEB_URL" <<'PY'
 import gzip, json, sys, urllib.request
 a = json.load(open(sys.argv[1]))
 assert len(a["archives"]) >= 1, a
 url = a["archives"][-1]["url"]
-if url.startswith("/"):
-    url = sys.argv[2] + url
+assert url.startswith(sys.argv[2] + "/api/"), f"expected proxied archive URL preserving port ({sys.argv[2]}), got {url}"
 raw_gz = urllib.request.urlopen(url).read()
 assert raw_gz[:2] == b"\x1f\x8b", "archive is not gzip"
 lines = [l for l in gzip.decompress(raw_gz).decode().splitlines() if l.strip()]
 assert len(lines) >= 1
 row = json.loads(lines[0])
 assert row["tag_uuid"], row
-print(f"OK: archive {a['archives'][-1]['key']} gunzipped to {len(lines)} enriched NDJSON rows")
+print(f"OK: archive {a['archives'][-1]['key']} via nginx ({url}) gunzipped to {len(lines)} enriched NDJSON rows")
 PY
 
 log "Step 4: Deploy v2 (drop 50, edit 20, rename 1 keeping UUIDv7+alias, add 10) and v3 + verify retained v1 pruned"

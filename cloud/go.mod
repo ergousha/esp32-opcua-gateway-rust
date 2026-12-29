@@ -8,6 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.4
 	github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue v1.21.34
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.76.4
+	github.com/aws/aws-sdk-go-v2/service/firehose v1.54.4
 	github.com/aws/aws-sdk-go-v2/service/iot v1.86.4
 	github.com/aws/aws-sdk-go-v2/service/iotdataplane v1.44.4
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.4

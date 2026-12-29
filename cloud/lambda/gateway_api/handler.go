@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -43,8 +44,16 @@ func callerFromContext(ctx context.Context) Caller {
 	return Caller{Role: "owner", TenantID: "default"}
 }
 
+// BrowseResult matches `gateway-host browse --format json-report`.
+type BrowseResult struct {
+	Tags         []compiler.ImportRow `json:"tags"`
+	Truncated    bool                 `json:"truncated"`
+	VisitedNodes int                  `json:"visited_nodes"`
+	FailedNodes  int                  `json:"failed_nodes"`
+}
+
 // BrowseFunc runs OPC UA address-space browsing in local mode.
-type BrowseFunc func(ctx context.Context, req BrowseRequest) ([]compiler.ImportRow, error)
+type BrowseFunc func(ctx context.Context, req BrowseRequest) (BrowseResult, error)
 
 // BrowseRequest specifies parameters for local PLC auto-browse.
 type BrowseRequest struct {
@@ -112,7 +121,10 @@ func (a *API) registerRoutes() {
 }
 
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	a.applyCORS(w, r)
+	if !a.applyCORSAndCheckOrigin(w, r) {
+		writeError(w, http.StatusForbidden, "origin not allowed")
+		return
+	}
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -120,20 +132,34 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.mux.ServeHTTP(w, r)
 }
 
-func (a *API) applyCORS(w http.ResponseWriter, r *http.Request) {
-	origin := r.Header.Get("Origin")
-	if a.localMode {
-		if origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-		} else {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		}
-	} else if a.allowedOrigin != "" && origin == a.allowedOrigin {
-		w.Header().Set("Access-Control-Allow-Origin", a.allowedOrigin)
+func isLocalhostOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return false
 	}
-	w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-Match, Authorization, X-Amz-Date, X-Amz-Security-Token, X-Amz-Content-Sha256")
-	w.Header().Set("Access-Control-Expose-Headers", "ETag")
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func (a *API) applyCORSAndCheckOrigin(w http.ResponseWriter, r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		allowed := false
+		if a.localMode {
+			allowed = isLocalhostOrigin(origin)
+		} else if a.allowedOrigin != "" && origin == a.allowedOrigin {
+			allowed = true
+		}
+		if !allowed {
+			return false
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-Match, Authorization, X-Amz-Date, X-Amz-Security-Token, X-Amz-Content-Sha256")
+		w.Header().Set("Access-Control-Expose-Headers", "ETag")
+	}
+	return true
 }
 
 func (a *API) requireOwner(w http.ResponseWriter, r *http.Request) (Caller, bool) {
@@ -357,6 +383,55 @@ func (a *API) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Enforce append-only ALIASES immutability: reject conflicting alias/UUID
+	// pairs and allocate fresh server-side aliases for new tags (ignoring any
+	// client-supplied alias on newly created tags).
+	storedAliases, err := a.repo.GetAliases(ctx, caller.TenantID, thing)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	uuidToAlias := make(map[string]uint32, len(storedAliases))
+	for alias, uuid := range storedAliases {
+		uuidToAlias[strings.ToLower(uuid)] = alias
+		if alias >= incoming.NextAlias {
+			incoming.NextAlias = alias + 1
+		}
+	}
+	for i := range incoming.Tags {
+		t := &incoming.Tags[i]
+		rawUUID := strings.TrimSpace(t.TagUUID)
+		if rawUUID == "" {
+			// Brand-new tag: always allocate alias on the server.
+			t.Alias = 0
+			continue
+		}
+		parsed, err := compiler.ParseUUID(rawUUID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("tag %q: %v", t.Address, err))
+			return
+		}
+		canonUUID := parsed.String()
+		t.TagUUID = canonUUID
+		if knownAlias, exists := uuidToAlias[canonUUID]; exists {
+			if t.Alias == 0 {
+				t.Alias = knownAlias
+			} else if t.Alias != knownAlias {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("tag %q (%s): alias %d conflicts with existing permanent alias %d", t.Address, canonUUID, t.Alias, knownAlias))
+				return
+			}
+		} else {
+			if t.Alias > 0 {
+				if ownerUUID, taken := storedAliases[t.Alias]; taken && !strings.EqualFold(ownerUUID, canonUUID) {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("tag %q: alias %d is already permanently assigned to %s", t.Address, t.Alias, ownerUUID))
+					return
+				}
+			}
+			// New UUID not in ALIASES: always allocate monotonically on the server.
+			t.Alias = 0
+		}
+	}
+
 	if err := compiler.NormalizeAndAllocate(&incoming); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -372,6 +447,10 @@ func (a *API) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	saved, err := a.repo.SaveCurrent(ctx, incoming, expectedRev)
 	if errors.Is(err, repo.ErrRevisionConflict) {
 		a.writeConflict(ctx, w, caller.TenantID, thing, err)
+		return
+	}
+	if errors.Is(err, repo.ErrAliasConflict) {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err != nil {
@@ -568,26 +647,29 @@ func (a *API) handleBrowse(w http.ResponseWriter, r *http.Request) {
 
 	browseCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	tags, err := a.browseFn(browseCtx, req)
+	report, err := a.browseFn(browseCtx, req)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("browse failed: %v", err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"endpoint": req.Endpoint,
-		"count":    len(tags),
-		"tags":     tags,
+		"endpoint":      req.Endpoint,
+		"count":         len(report.Tags),
+		"tags":          report.Tags,
+		"truncated":     report.Truncated,
+		"visited_nodes": report.VisitedNodes,
+		"failed_nodes":  report.FailedNodes,
 	})
 }
 
-func (a *API) execBrowseBin(ctx context.Context, req BrowseRequest) ([]compiler.ImportRow, error) {
+func (a *API) execBrowseBin(ctx context.Context, req BrowseRequest) (BrowseResult, error) {
 	args := []string{
 		"browse",
 		"--endpoint", req.Endpoint,
 		"--max-depth", strconv.Itoa(req.MaxDepth),
 		"--max-nodes", strconv.Itoa(req.MaxNodes),
 		"--default-scan-ms", strconv.FormatUint(uint64(req.DefaultScanMs), 10),
-		"--format", "json",
+		"--format", "json-report",
 	}
 	if req.Root != "" {
 		args = append(args, "--root", req.Root)
@@ -597,13 +679,13 @@ func (a *API) execBrowseBin(ctx context.Context, req BrowseRequest) ([]compiler.
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		return BrowseResult{}, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	var rows []compiler.ImportRow
-	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil {
-		return nil, fmt.Errorf("parsing browse output: %w", err)
+	var report BrowseResult
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		return BrowseResult{}, fmt.Errorf("parsing browse output: %w", err)
 	}
-	return rows, nil
+	return report, nil
 }
 
 func (a *API) handleDeploy(w http.ResponseWriter, r *http.Request) {
@@ -772,31 +854,35 @@ func (a *API) handleDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check revision and persist enabled=false BEFORE updating the device shadow
+	// so a 412 conflict or storage error never stops the gateway prematurely.
+	cur, err := a.loadOrDefaultConfig(ctx, caller.TenantID, thing)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cur.Config.Enabled = false
+	saved, err := a.repo.SaveCurrent(ctx, cur.Config, expectedRev)
+	if errors.Is(err, repo.ErrRevisionConflict) {
+		a.writeConflict(ctx, w, caller.TenantID, thing, err)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
 	if err := a.iot.UpdateDesired(ctx, thing, map[string]any{"enabled": false}); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
-	var etag string
-	var rev uint64
-	if cur, err := a.repo.GetCurrent(ctx, caller.TenantID, thing); err == nil {
-		cur.Config.Enabled = false
-		saved, saveErr := a.repo.SaveCurrent(ctx, cur.Config, expectedRev)
-		if errors.Is(saveErr, repo.ErrRevisionConflict) {
-			a.writeConflict(ctx, w, caller.TenantID, thing, saveErr)
-			return
-		}
-		if saveErr == nil {
-			rev = saved.Revision
-			etag = repo.FormatETag(saved.Revision)
-			w.Header().Set("ETag", etag)
-		}
-	}
-
+	etag := repo.FormatETag(saved.Revision)
+	w.Header().Set("ETag", etag)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"enabled":  false,
-		"revision": rev,
+		"revision": saved.Revision,
 		"etag":     etag,
 	})
 }
