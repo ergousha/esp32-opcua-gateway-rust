@@ -36,9 +36,10 @@ use futures_core::Stream;
 use opcua_client::transport::TcpConnector;
 use opcua_client::{ClientBuilder, DataChangeCallback, IdentityToken, Session, SessionEventLoop};
 use opcua_types::{
-    constants::SECURITY_POLICY_NONE_URI, AttributeId, EndpointDescription, ExtensionObject,
-    MessageSecurityMode, MonitoredItemCreateRequest, MonitoringMode, MonitoringParameters, NodeId,
-    QualifiedName, ReadValueId, StatusCode, TimestampsToReturn, UserTokenPolicy, Variant,
+    constants::SECURITY_POLICY_NONE_URI, AttributeId, DataChangeFilter, DataChangeTrigger,
+    DeadbandType, EndpointDescription, ExtensionObject, MessageSecurityMode,
+    MonitoredItemCreateRequest, MonitoringMode, MonitoringParameters, NodeId, QualifiedName,
+    ReadValueId, StatusCode, TimestampsToReturn, UserTokenPolicy, Variant,
 };
 use tokio::task::JoinHandle;
 
@@ -51,6 +52,10 @@ use crate::Clock;
 /// NodeId of `Server_NamespaceArray`, used to resolve `ns_uri`.
 const SERVER_NAMESPACE_ARRAY: u32 = 2255;
 
+/// NodeId of `Server_ServerStatus_CurrentTime`, used to measure the clock
+/// offset between the OPC UA server and the gateway on connect.
+const SERVER_CURRENT_TIME: u32 = 2258;
+
 /// Callback invoked for every incoming data change.
 pub type SampleSink = Arc<dyn Fn(RawSample) + Send + Sync>;
 
@@ -62,6 +67,16 @@ pub type SampleSink = Arc<dyn Fn(RawSample) + Send + Sync>;
 pub struct ItemOutcome {
     /// StatusCode the server returned.
     pub status: u32,
+}
+
+/// Outcome of creating a subscription, including the server-revised
+/// publishing interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatedSubscription {
+    /// Server-assigned subscription ID.
+    pub id: u32,
+    /// Publishing interval the server actually revised to, in milliseconds.
+    pub revised_publish_ms: u32,
 }
 
 /// A live OPC UA session plus the task driving it.
@@ -299,6 +314,43 @@ impl Connection {
         reason
     }
 
+    /// Reads the server's current wall-clock time (`Server_ServerStatus_CurrentTime`).
+    pub async fn server_time_ms(&self) -> Result<i64> {
+        let node = NodeId::new(0u16, SERVER_CURRENT_TIME);
+        let results = self
+            .session
+            .read(&[ReadValueId::from(node)], TimestampsToReturn::Neither, 0.0)
+            .await
+            .map_err(|e| anyhow!("reading Server_ServerStatus_CurrentTime: {e}"))?;
+
+        let Some(dv) = results.into_iter().next() else {
+            return Err(anyhow!(
+                "Server_ServerStatus_CurrentTime read returned no results"
+            ));
+        };
+        if let Some(status) = dv.status {
+            if !status.is_good() {
+                return Err(anyhow!(
+                    "Server_ServerStatus_CurrentTime returned bad status: {status}"
+                ));
+            }
+        }
+        match dv.value {
+            Some(Variant::DateTime(dt)) => {
+                let ms = dt.as_chrono().timestamp_millis();
+                if ms <= 0 {
+                    return Err(anyhow!(
+                        "Server_ServerStatus_CurrentTime returned unset timestamp: {ms}"
+                    ));
+                }
+                Ok(ms)
+            }
+            other => Err(anyhow!(
+                "Server_ServerStatus_CurrentTime had unexpected type: {other:?}"
+            )),
+        }
+    }
+
     /// Reads the server's NamespaceArray so `ns_uri` can be resolved to an index.
     pub async fn namespace_array(&self) -> Result<Vec<String>> {
         let node = NodeId::new(0u16, SERVER_NAMESPACE_ARRAY);
@@ -330,7 +382,7 @@ impl Connection {
         publish_ms: u32,
         sink: SampleSink,
         clock: Clock,
-    ) -> Result<u32> {
+    ) -> Result<CreatedSubscription> {
         let interval = Duration::from_millis(publish_ms.max(1) as u64);
 
         // Keep-alive count is expressed in publishing intervals; ~10 s of
@@ -358,7 +410,19 @@ impl Connection {
             .await
             .map_err(|e| anyhow!("creating subscription at {publish_ms} ms: {e}"))?;
 
-        Ok(id)
+        let revised_publish_ms = self
+            .session
+            .subscription_state
+            .lock()
+            .get(id)
+            .map(|s| s.publishing_interval().as_millis().min(u32::MAX as u128) as u32)
+            .filter(|&ms| ms > 0)
+            .unwrap_or(publish_ms);
+
+        Ok(CreatedSubscription {
+            id,
+            revised_publish_ms,
+        })
     }
 
     /// Deletes subscriptions, together with their monitored items.
@@ -457,15 +521,23 @@ impl Connection {
         for item in items {
             let node_id = NodeId::from_str(&item.tag.node_id)
                 .map_err(|e| anyhow!("unparseable NodeId {}: {e:?}", item.tag.node_id))?;
+            let filter = match item.tag.deadband {
+                Some(value) if value.is_finite() && value > 0.0 => {
+                    ExtensionObject::from_message(DataChangeFilter {
+                        trigger: DataChangeTrigger::StatusValue,
+                        deadband_type: DeadbandType::Absolute as u32,
+                        deadband_value: value,
+                    })
+                }
+                _ => ExtensionObject::null(),
+            };
             requests.push(MonitoredItemCreateRequest {
                 item_to_monitor: ReadValueId::from(node_id),
                 monitoring_mode: MonitoringMode::Reporting,
                 requested_parameters: MonitoringParameters {
                     client_handle: item.client_handle,
                     sampling_interval: item.tag.scan_rate_ms as f64,
-                    // Deadband filtering is a phase-2 concern; the bundle
-                    // carries the value but the server is not asked for it yet.
-                    filter: ExtensionObject::null(),
+                    filter,
                     queue_size: ITEM_QUEUE_SIZE,
                     discard_oldest: true,
                 },
@@ -488,12 +560,76 @@ impl Connection {
                 items.len()
             ));
         }
-        Ok(created
+        let mut outcomes: Vec<ItemOutcome> = created
             .into_iter()
             .map(|result| ItemOutcome {
                 status: result.result.status_code.bits(),
             })
-            .collect())
+            .collect();
+
+        // Servers may reject deadband filters on non-numeric nodes (or lack
+        // filter support altogether). Retry those items once without a filter
+        // so existing bundles never lose tags silently.
+        let mut fallback_indices = Vec::new();
+        let mut fallback_requests = Vec::new();
+        for (idx, (item, outcome)) in items.iter().zip(&outcomes).enumerate() {
+            let has_deadband = item.tag.deadband.is_some_and(|d| d.is_finite() && d > 0.0);
+            let status = StatusCode::from(outcome.status);
+            let filter_rejected = status == StatusCode::BadFilterNotAllowed
+                || status == StatusCode::BadMonitoredItemFilterUnsupported;
+            if has_deadband && filter_rejected {
+                log::warn!(
+                    "tag id={} {} rejected deadband {:?} ({status}); retrying without filter",
+                    item.tag.id,
+                    item.tag.address,
+                    item.tag.deadband
+                );
+                let node_id = NodeId::from_str(&item.tag.node_id)
+                    .map_err(|e| anyhow!("unparseable NodeId {}: {e:?}", item.tag.node_id))?;
+                fallback_indices.push(idx);
+                fallback_requests.push(MonitoredItemCreateRequest {
+                    item_to_monitor: ReadValueId::from(node_id),
+                    monitoring_mode: MonitoringMode::Reporting,
+                    requested_parameters: MonitoringParameters {
+                        client_handle: item.client_handle,
+                        sampling_interval: item.tag.scan_rate_ms as f64,
+                        filter: ExtensionObject::null(),
+                        queue_size: ITEM_QUEUE_SIZE,
+                        discard_oldest: true,
+                    },
+                });
+            }
+        }
+        if !fallback_requests.is_empty() {
+            let retried = self
+                .session
+                .create_monitored_items(
+                    subscription_id,
+                    TimestampsToReturn::Both,
+                    fallback_requests,
+                )
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "retrying {} monitored items without deadband: {e}",
+                        fallback_indices.len()
+                    )
+                })?;
+            if retried.len() != fallback_indices.len() {
+                return Err(anyhow!(
+                    "server answered {} of {} deadband-fallback requests",
+                    retried.len(),
+                    fallback_indices.len()
+                ));
+            }
+            for (idx, result) in fallback_indices.into_iter().zip(retried) {
+                outcomes[idx] = ItemOutcome {
+                    status: result.result.status_code.bits(),
+                };
+            }
+        }
+
+        Ok(outcomes)
     }
 
     /// Closes the session and stops the event loop.

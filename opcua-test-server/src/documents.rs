@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::catalogue::{Tag, NAMESPACE_URI};
+use crate::export::ExportTag;
 
 /// A tag bundle exactly as it is published.
 #[derive(Debug, Clone)]
@@ -35,13 +36,45 @@ pub struct Bundle {
 
 /// Builds the grouped wire form of the tag bundle and its digest.
 ///
-/// Byte-deterministic: groups are ordered by scan rate and tags keep their
-/// catalogue order, assigned deterministic `1..=tags.len()` `u32` wire aliases,
-/// so republishing an unchanged tag set yields the same SHA-256 — which is what
-/// makes the gateway's idempotency check meaningful.
+/// Byte-deterministic: groups are ordered by `(scan_rate_ms, deadband)` and
+/// tags keep their catalogue order, assigned deterministic `1..=tags.len()`
+/// `u32` wire aliases, so republishing an unchanged tag set yields the same
+/// SHA-256 — which is what makes the gateway's idempotency check meaningful.
 pub fn bundle(thing: &str, version: u32, tags: &[Tag]) -> Bundle {
+    let entries: Vec<(u32, Option<f64>, &str)> = tags
+        .iter()
+        .map(|t| (t.scan_rate_ms, t.deadband, t.address))
+        .collect();
+    build_bundle(thing, version, &entries)
+}
+
+/// Builds a grouped wire bundle from [`ExportTag`] entries.
+///
+/// When `include_deadband` is `false`, every tag's deadband is omitted (used
+/// by the benchmark harness to compare deadband-off vs deadband-on traffic).
+pub fn bundle_from_export_tags(
+    thing: &str,
+    version: u32,
+    tags: &[ExportTag],
+    include_deadband: bool,
+) -> Bundle {
+    let entries: Vec<(u32, Option<f64>, &str)> = tags
+        .iter()
+        .map(|t| {
+            let db = if include_deadband { t.deadband } else { None };
+            (t.scan_rate_ms, db, t.address.as_str())
+        })
+        .collect();
+    build_bundle(thing, version, &entries)
+}
+
+fn canonical_deadband(deadband: Option<f64>) -> Option<f64> {
+    deadband.filter(|&d| d.is_finite() && d > 0.0)
+}
+
+fn build_bundle(thing: &str, version: u32, entries: &[(u32, Option<f64>, &str)]) -> Bundle {
     // Structs rather than `json!`, which would sort the keys: the documented
-    // wire form is `{"v":…,"g":[{"r":…,"id":[…],"a":[…]}]}`, in that order.
+    // wire form is `{"v":…,"g":[{"r":…,"d":…,"id":[…],"a":[…]}]}`, in that order.
     #[derive(Serialize)]
     struct Wire<'a> {
         v: u32,
@@ -50,21 +83,28 @@ pub fn bundle(thing: &str, version: u32, tags: &[Tag]) -> Bundle {
     #[derive(Serialize)]
     struct Group<'a> {
         r: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        d: Option<f64>,
         id: Vec<u32>,
         a: Vec<&'a str>,
     }
 
-    let mut by_rate: BTreeMap<u32, (Vec<u32>, Vec<&str>)> = BTreeMap::new();
-    for (idx, tag) in tags.iter().enumerate() {
-        let entry = by_rate.entry(tag.scan_rate_ms).or_default();
-        entry.0.push((idx + 1) as u32);
-        entry.1.push(tag.address);
+    type GroupBucket<'a> = (Option<f64>, Vec<u32>, Vec<&'a str>);
+    let mut by_key: BTreeMap<(u32, u64), GroupBucket<'_>> = BTreeMap::new();
+    for (idx, &(scan_rate_ms, raw_deadband, address)) in entries.iter().enumerate() {
+        let d = canonical_deadband(raw_deadband);
+        let d_key = d.map(f64::to_bits).unwrap_or(0);
+        let entry = by_key
+            .entry((scan_rate_ms, d_key))
+            .or_insert((d, Vec::new(), Vec::new()));
+        entry.1.push((idx + 1) as u32);
+        entry.2.push(address);
     }
     let wire = Wire {
         v: version,
-        g: by_rate
+        g: by_key
             .into_iter()
-            .map(|(r, (id, a))| Group { r, id, a })
+            .map(|((r, _), (d, id, a))| Group { r, d, id, a })
             .collect(),
     };
 
@@ -80,7 +120,7 @@ pub fn bundle(thing: &str, version: u32, tags: &[Tag]) -> Bundle {
         version,
         payload,
         sha256,
-        count: tags.len(),
+        count: entries.len(),
         topic: bundle_topic(thing, version),
     }
 }
@@ -90,6 +130,15 @@ pub fn tag_id_map(tags: &[Tag]) -> BTreeMap<u32, &'static str> {
     tags.iter()
         .enumerate()
         .map(|(idx, tag)| ((idx + 1) as u32, tag.address))
+        .collect()
+}
+
+/// Deterministic `u32` wire alias -> tag address lookup matching
+/// [`bundle_from_export_tags`].
+pub fn tag_id_map_from_export_tags(tags: &[ExportTag]) -> BTreeMap<u32, String> {
+    tags.iter()
+        .enumerate()
+        .map(|(idx, tag)| ((idx + 1) as u32, tag.address.clone()))
         .collect()
 }
 
@@ -135,6 +184,8 @@ pub struct Desired {
     pub batch_max_bytes: usize,
     /// Batch age limit.
     pub batch_max_age_ms: u64,
+    /// Steady-tag checkpoint interval in seconds (`0` disables).
+    pub max_silence_s: u32,
     /// Replaces the bundle's real digest in `cfg.sha256`.
     pub sha256_override: Option<String>,
 }
@@ -152,9 +203,10 @@ impl Desired {
             session_timeout_ms: 60_000,
             keepalive_ms: 10_000,
             publish_ms: 1_000,
-            batch_max_items: 100,
-            batch_max_bytes: 16_384,
+            batch_max_items: 1_000,
+            batch_max_bytes: 3_700,
             batch_max_age_ms: 2_000,
+            max_silence_s: 3_600,
             sha256_override: None,
         }
     }
@@ -184,6 +236,7 @@ impl Desired {
                 "batch_max_items": self.batch_max_items,
                 "batch_max_bytes": self.batch_max_bytes,
                 "batch_max_age_ms": self.batch_max_age_ms,
+                "max_silence_s": self.max_silence_s,
             },
             "cfg": {
                 "v": bundle.version,

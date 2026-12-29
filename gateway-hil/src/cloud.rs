@@ -20,6 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use aws_sdk_iotdataplane::primitives::Blob;
+use gateway_core::batcher::decompress_gzip;
+use gateway_core::codec::base64_decode;
 use gateway_core::shadow::SHADOW_NAME;
 use opcua_test_server::documents::Bundle;
 use serde_json::{json, Value};
@@ -270,7 +272,7 @@ impl Cloud {
                 }
             };
             for event in page.events() {
-                if let Some(Ok(batch)) = event.message().map(serde_json::from_str::<Value>) {
+                if let Some(batch) = event.message().and_then(decode_log_event) {
                     batches.push(batch);
                 }
             }
@@ -300,6 +302,29 @@ impl Cloud {
         }
         batches
     }
+}
+
+/// Decodes a CloudWatch Logs event produced by `gateway_opcua_telemetry_to_logs`.
+///
+/// Accepts the base64+gzip envelope `{"gz":"...","thing":"...","ts":...}` as
+/// well as legacy uncompressed JSON batches.
+pub fn decode_log_event(message: &str) -> Option<Value> {
+    let val: Value = serde_json::from_str(message).ok()?;
+    let Some(gz_b64) = val.get("gz").and_then(Value::as_str) else {
+        return Some(val);
+    };
+    let gz_bytes = base64_decode(gz_b64)?;
+    let raw = decompress_gzip(&gz_bytes, 128 * 1024).ok()?;
+    let mut decoded: Value = serde_json::from_slice(&raw).ok()?;
+    if let Value::Object(ref mut obj) = decoded {
+        if let Some(thing) = val.get("thing") {
+            obj.insert("thing".to_string(), thing.clone());
+        }
+        if let Some(ts) = val.get("ts") {
+            obj.insert("ts".to_string(), ts.clone());
+        }
+    }
+    Some(decoded)
 }
 
 /// Highest config version a shadow document knows of, desired or reported.
@@ -383,5 +408,47 @@ mod tests {
         assert_eq!(rows["a"][1].len(), 4);
         assert_eq!(rows["b"][0][2], true);
         assert_eq!(rows["unknown#99"][0][2], 5.0);
+    }
+
+    #[test]
+    fn decode_log_event_handles_base64_gzip_and_legacy_json() {
+        use gateway_core::batcher::{Batch, Sample};
+        use gateway_core::codec::base64_encode;
+        use gateway_core::value::TagValue;
+
+        let batch = Batch {
+            t: 1_753_660_800_000,
+            v: 5,
+            d: vec![Sample {
+                id: 1,
+                ts_ms: 1_753_660_800_025,
+                value: TagValue::F64(42.5),
+                status: 0,
+                cfg_v: 5,
+            }],
+        };
+        let (gz, _) = batch.encode_gzip().unwrap();
+        let envelope = json!({
+            "gz": base64_encode(&gz),
+            "thing": "gw-1",
+            "ts": 1_753_660_801_000i64,
+        })
+        .to_string();
+        let decoded = decode_log_event(&envelope).unwrap();
+        assert_eq!(decoded["t"], 1_753_660_800_000i64);
+        assert_eq!(decoded["v"], 5);
+        assert_eq!(decoded["d"][0][0], 1);
+        assert_eq!(decoded["d"][0][1], 25);
+        assert_eq!(decoded["d"][0][2], 42.5);
+        assert_eq!(decoded["thing"], "gw-1");
+        assert_eq!(decoded["ts"], 1_753_660_801_000i64);
+
+        let legacy = r#"{"t":1,"v":2,"d":[[1,0,true]],"thing":"gw-1","ts":2}"#;
+        let legacy_decoded = decode_log_event(legacy).unwrap();
+        assert_eq!(legacy_decoded["v"], 2);
+        assert_eq!(legacy_decoded["d"][0][2], true);
+
+        let bad_b64 = r#"{"gz":"not-valid-base64*","thing":"gw-1","ts":2}"#;
+        assert!(decode_log_event(bad_b64).is_none());
     }
 }

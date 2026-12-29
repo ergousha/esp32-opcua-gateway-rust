@@ -13,9 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gateway_core::batcher::{Batcher, Sample};
+use gateway_core::batcher::{decompress_gzip, Batcher, Sample};
 use gateway_core::health::Reported;
-use gateway_core::settings::{DesiredSettings, TelemetrySettings};
+use gateway_core::settings::{
+    DesiredSettings, TelemetrySettings, DEFAULT_BATCH_MAX_BYTES, DEFAULT_MAX_SILENCE_S,
+};
 use gateway_opcua::{AppliedConfig, Client, ConfigError, Options};
 use opcua_test_server::catalogue::Tag;
 use opcua_test_server::documents::{self, Desired};
@@ -188,16 +190,18 @@ pub fn telemetry_settings() -> TelemetrySettings {
     TelemetrySettings {
         topic: documents::telemetry_topic(THING),
         qos: 1,
-        batch_max_items: 100,
-        batch_max_bytes: 16_384,
+        batch_max_items: 1_000,
+        batch_max_bytes: DEFAULT_BATCH_MAX_BYTES,
         batch_max_age_ms: 2_000,
+        max_silence_s: DEFAULT_MAX_SILENCE_S,
     }
 }
 
-/// Runs samples through the real batcher and returns the batches exactly as
-/// they would be published: the JSON of §4.3.
+/// Runs samples through the real batcher and gzip encoder, verifying the gzip
+/// magic header and wire-size cap, then gunzips back to JSON for assertions.
 pub fn encode(samples: Vec<Sample>) -> Vec<Value> {
-    let mut batcher = Batcher::new(&telemetry_settings());
+    let settings = telemetry_settings();
+    let mut batcher = Batcher::new(&settings);
     let mut batches = Vec::new();
     for sample in samples {
         if let Some((batch, _)) = batcher.push(sample, 0) {
@@ -205,18 +209,28 @@ pub fn encode(samples: Vec<Sample>) -> Vec<Value> {
         }
     }
     batches.extend(batcher.flush(0).map(|(batch, _)| batch));
-    batches
-        .iter()
-        .map(|b| {
-            let bytes = serde_json::to_vec(b).expect("batches serialise");
+    let mut out = Vec::new();
+    for b in batches {
+        let encoded = b
+            .encode_gzip_chunks(settings.batch_max_bytes)
+            .expect("batches gzip-encode within budget");
+        assert_eq!(
+            encoded.skipped_samples, 0,
+            "no test sample should be skipped"
+        );
+        for chunk in encoded.chunks {
+            assert_eq!(&chunk.gzip[..2], &[0x1f, 0x8b], "must be RFC 1952 gzip");
             assert!(
-                bytes.len() <= telemetry_settings().batch_max_bytes,
-                "batch of {} B exceeds the budget",
-                bytes.len()
+                chunk.gzip.len() <= settings.batch_max_bytes,
+                "gzipped batch {} B exceeds budget {} B",
+                chunk.gzip.len(),
+                settings.batch_max_bytes
             );
-            serde_json::from_slice(&bytes).expect("batches are valid JSON")
-        })
-        .collect()
+            let raw = decompress_gzip(&chunk.gzip, 128 * 1024).expect("valid gzip payload");
+            out.push(serde_json::from_slice(&raw).expect("batches are valid JSON"));
+        }
+    }
+    out
 }
 
 /// Flattens published batches into `{address: [row, …]}`.

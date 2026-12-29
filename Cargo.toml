@@ -42,14 +42,14 @@ gateway-opcua = { path = "gateway-opcua" }
 # The platform device SDK (ergousha/iot-device-sdk): enrolment with an NVS
 # soft key, OTA, the platform shadow, the bench console. signed-only: unsigned
 # OTA jobs are refused (plan Phase 6).
-device-sdk = { git = "https://github.com/ergousha/iot-device-sdk", rev = "8db735e839d9d16a7d7ce3dca37f827039b0a0f9", features = ["nvs-soft-key", "signed-only"] }
+device-sdk = { git = "https://github.com/ergousha/iot-device-sdk", rev = "2347097f8c52ad5acf68d2b3768890b412411df1", features = ["nvs-soft-key", "signed-only"] }
 
 # NOT: W5500 artik ESP-IDF'in dahili esp_eth SPI surucusuyle (lwIP netif olarak)
 # suruluyor; boylece TCP/IP + mbedTLS + MQTT dogrudan calisiyor. Bu yuzden
 # saf-Rust register surucusu (w5500-ll) ve embedded-hal kaldirildi.
 
 [build-dependencies]
-platform-build = { git = "https://github.com/ergousha/iot-device-sdk", rev = "8db735e839d9d16a7d7ce3dca37f827039b0a0f9" }
+platform-build = { git = "https://github.com/ergousha/iot-device-sdk", rev = "2347097f8c52ad5acf68d2b3768890b412411df1" }
 
 [profile.release]
 opt-level = "s"

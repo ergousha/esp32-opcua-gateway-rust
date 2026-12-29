@@ -329,7 +329,7 @@ fn log_stack_placement(before: InternalHeap) {
 
 fn update_counters(opcua: &Client, publisher: &Publisher) {
     let (dropped, coalesced) = opcua.queue_counters();
-    let dropped = dropped + publisher.dropped_batches();
+    let dropped = dropped + publisher.dropped_batches() + publisher.dropped_samples();
     opcua.update_reported(|r| {
         r.dropped = dropped;
         r.coalesced = coalesced;

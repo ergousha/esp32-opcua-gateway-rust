@@ -22,7 +22,12 @@
 pub mod blackhole;
 pub mod catalogue;
 pub mod documents;
+pub mod export;
+mod http;
+pub mod perf;
 mod server;
 
 pub use blackhole::Blackhole;
-pub use server::{Options, TestServer, DEFAULT_PATH, DEFAULT_PORT, DEFAULT_TICK};
+pub use export::ExportTag;
+pub use perf::{perf_tags, Churn, PerfTag, Profile};
+pub use server::{Options, ServerStats, TestServer, DEFAULT_PATH, DEFAULT_PORT, DEFAULT_TICK};

@@ -198,7 +198,7 @@ pub async fn execute(args: RunArgs) -> Result<()> {
                 }
 
                 let (q_dropped, q_coalesced) = opcua.queue_counters();
-                let dropped = q_dropped + publisher.dropped_batches();
+                let dropped = q_dropped + publisher.dropped_batches() + publisher.dropped_samples();
                 let uptime_s = started.elapsed().as_secs();
                 opcua.update_reported(|r| {
                     r.dropped = dropped;

@@ -109,6 +109,8 @@ pub enum BundleError {
     },
     /// A scan rate was outside the permitted range.
     BadScanRate(u32),
+    /// A deadband value was negative, NaN, or infinite.
+    BadDeadband(String),
     /// A group's `id` and `a` arrays had different lengths.
     IdCountMismatch {
         /// Number of entries in `id`.
@@ -149,6 +151,9 @@ impl fmt::Display for BundleError {
                 f,
                 "scan rate {r} ms outside {MIN_SCAN_RATE_MS}..={MAX_SCAN_RATE_MS}"
             ),
+            BundleError::BadDeadband(v) => {
+                write!(f, "invalid deadband {v}: must be finite and >= 0")
+            }
             BundleError::IdCountMismatch { ids, addresses } => {
                 write!(f, "group has {ids} tag ids for {addresses} addresses")
             }
@@ -278,6 +283,14 @@ pub fn expand_with_limits(
         if !(MIN_SCAN_RATE_MS..=MAX_SCAN_RATE_MS).contains(&group.r) {
             return Err(BundleError::BadScanRate(group.r));
         }
+        let deadband = match group.d {
+            None => None,
+            Some(d) if !d.is_finite() || d < 0.0 => {
+                return Err(BundleError::BadDeadband(d.to_string()));
+            }
+            Some(0.0) => None,
+            Some(d) => Some(d),
+        };
         let id_type = group.i.unwrap_or(default_id_type);
 
         for (idx, address) in group.a.iter().enumerate() {
@@ -304,7 +317,7 @@ pub fn expand_with_limits(
                 address: address.clone(),
                 node_id,
                 scan_rate_ms: group.r,
-                deadband: group.d,
+                deadband,
             });
         }
     }
@@ -350,7 +363,8 @@ mod tests {
         assert_eq!(tags[0].address, "slow");
         assert_eq!(tags[0].node_id, "ns=2;s=slow");
         assert_eq!(tags[0].scan_rate_ms, 1000);
-        assert_eq!(tags[0].deadband, Some(0.0));
+        // Zero deadband canonicalizes to None.
+        assert_eq!(tags[0].deadband, None);
         assert_eq!(tags[1].id, 2);
         assert_eq!(tags[1].node_id, "ns=2;s=Chan1.Dev1.Tag0001");
         assert_eq!(tags[2].id, 3);
@@ -359,6 +373,63 @@ mod tests {
         // Per-group id_type override.
         assert_eq!(tags[3].id, 4);
         assert_eq!(tags[3].node_id, "ns=2;i=4711");
+    }
+
+    #[test]
+    fn deadband_validation_and_canonicalization() {
+        let b_zero = TagBundle {
+            v: 1,
+            g: vec![TagGroup {
+                r: 1000,
+                d: Some(0.0),
+                i: None,
+                id: vec![1],
+                a: vec!["a".into()],
+            }],
+        };
+        let b_none = TagBundle {
+            v: 1,
+            g: vec![TagGroup {
+                r: 1000,
+                d: None,
+                i: None,
+                id: vec![1],
+                a: vec!["a".into()],
+            }],
+        };
+        let t_zero = expand(&b_zero, 2, IdType::S).unwrap();
+        let t_none = expand(&b_none, 2, IdType::S).unwrap();
+        assert_eq!(t_zero[0].deadband, None);
+        assert!(crate::diff::diff(&t_zero, &t_none).is_empty());
+
+        let b_pos = TagBundle {
+            v: 1,
+            g: vec![TagGroup {
+                r: 1000,
+                d: Some(0.5),
+                i: None,
+                id: vec![1],
+                a: vec!["a".into()],
+            }],
+        };
+        assert_eq!(expand(&b_pos, 2, IdType::S).unwrap()[0].deadband, Some(0.5));
+
+        for bad in [-0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let b = TagBundle {
+                v: 1,
+                g: vec![TagGroup {
+                    r: 1000,
+                    d: Some(bad),
+                    i: None,
+                    id: vec![1],
+                    a: vec!["a".into()],
+                }],
+            };
+            assert!(
+                matches!(expand(&b, 2, IdType::S), Err(BundleError::BadDeadband(_))),
+                "deadband {bad} should be rejected"
+            );
+        }
     }
 
     #[test]

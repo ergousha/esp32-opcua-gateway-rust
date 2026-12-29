@@ -1331,3 +1331,52 @@ espflash flash --port <port> --bootloader target/stack-debug/bootloader.bin \
   addresses in the catalogue, keep the number of distinct scan rates small, and
   watch `reported.free_heap` on hardware — the cap is supposed to be a measured
   number, and the HIL run is where that measurement has to happen.
+
+---
+
+## 12. 250-Tag Local Performance Benchmark (Phase 2)
+
+Automated host benchmark harness: [`gateway-host/examples/bench_250.rs`](../gateway-host/examples/bench_250.rs),
+running the real `gateway-core` + `gateway-opcua` + `gateway-runtime` stack
+(with `gateway_opcua::preload_types()` called at startup, matching ESP32 boot)
+against `opcua-test-server --profile perf --tags 250 --churn normal`
+(`tick = 250 ms`, 5 distinct scan rates: `250`, `1000`, `2000`, `5000`, `10000 ms`,
+25 fast / 75 medium noisy with `deadband = 0.5` / 150 slow steady+bool+string).
+
+### Reproduce
+
+```sh
+RUSTUP_TOOLCHAIN=stable cargo run --release -p gateway-host --example bench_250 --target host-tuple -- --duration-s 300 --outage-s 60
+```
+
+### Measured Results (`--duration-s 300 --outage-s 60`, release, `zlib-rs` level 6, adaptive staging from `3×`)
+
+| Metric | Profile A (`3,700 B`, no deadband) | Profile B (`3,700 B`, deadband + checkpoint + 60 s outage) | Profile C (`5,000 B`, `60/min`, deadband, `30 s` age) |
+| --- | ---: | ---: | ---: |
+| Applied / Failed tags | 250 / 0 | 250 / 0 | 250 / 0 |
+| `reported.srv_publish_ms` | 250 ms | 250 ms | 250 ms |
+| Sync time (`Connecting → Running`) | 21 ms | 22 ms | 21 ms |
+| Bundle wire size (cap `10,240 B`) | 6,403 B | 6,443 B | 6,443 B |
+| Host heap delta / peak delta | 2,292,478 B / 2,794,105 B (~2,729 KiB) | 769,730 B / 1,305,020 B (~1,274 KiB) | 792,141 B / 1,369,846 B (~1,338 KiB) |
+| Samples ingested (300 s) | 26,424 (88.1/s) | 20,871 (69.6/s) | 20,983 (69.9/s) |
+| `SampleQueue` `dropped` / `coalesced` | 0 / 0 | 0 / 0 | 0 / 0 |
+| Live batches (`pub` / `gen` rate, `pending` at 300 s) | 41 (8.2/min pub, 8.20/min gen, `pending = 0`) | 32 (6.4/min pub, **7.00/min gen**, `pending = 3`) | 25 (5.0/min pub, 5.00/min gen, `pending = 0`) |
+| Total batches (incl. final flush) / dropped batches / skipped samples | 42 / 0 / 0 | 36 / 0 / 0 | 26 / 0 / 0 |
+| Avg samples / batch | 629.1 | 579.8 | 807.0 |
+| Gzip wire bytes (avg / max) | 3,340 B / 3,572 B | 3,110 B / 3,578 B | 4,250 B / 4,790 B |
+| Raw JSON bytes (avg) / compression ratio | 10,325 B / 3.09× | 9,436 B / 3.03× | 13,389 B / 3.15× |
+| Gzip encode CPU (avg, host) | 8,175 µs/batch\* | 18,471 µs/batch\* | 1,857 µs/batch |
+| Firehose Base64 record (avg / max) | 4,508 B / **4,816 B** (1× 5 KB unit) | 4,200 B / **4,824 B** (1× 5 KB unit) | 5,720 B / **6,440 B** (2× 5 KB unit) |
+| Limiter refusals | 0 | 0 | 0 |
+| Store-and-forward (60 s outage) | — | peak 7 batches (24,601 B), `max_in_60s = 8`, remaining drained in 26 s | — |
+
+*\*Host slept during Profiles A and B, inflating wall-clock `gzip_cpu_avg`; Profile C's 1.86 ms/batch reflects uninterrupted level-6 `zlib-rs` encode time.*
+
+### Key Takeaways
+
+1. **Heap-allocated `zlib-rs` + adaptive staging + level 6 solved both stack safety and batch density:** Switching from `miniz_oxide` level 1 (`~2.55×`, 64 KB stack `CompressorOxide`) to pure-Rust `zlib-rs` level 6 (`~3.03–3.15×`, heap-allocated buffers, tested on a 32 KB thread stack) plus EMA adaptive staging raised Profile B density from `461.8 → 579.8 samples/batch` (`3,110 B` avg / `3,578 B` max wire), cutting generation rate to **`7.00 batches/min`**.
+2. **Default `8/min` telemetry budget margins (5-minute run):**
+   - **With deadband (Profile B):** `7.00 batches/min` generated against the `8/min` telemetry budget (leaving ~`1.0 batch/min` sustained catch-up margin). During the 60 s outage the ring buffered 7 batches (`24.6 KiB`) and drained cleanly down to 3 pending within 140 s of reconnect (remaining 3 drained in 26 s simulated, `max_in_60s = 8`, 0 dropped). No `guard.tf` ceiling increase is required for this 250-tag deadband workload.
+   - **Without deadband (Profile A):** `8.20 batches/min` generated slightly exceeds the `8/min` budget under sustained continuous updates, so deadband (or a higher publish budget with updated `guard.tf`) is required to prevent long-term backlog growth without deadband.
+3. **Firehose 5 KB billing boundary validated:** Profiles A and B stay below Amazon Data Firehose's 5,120 B Base64-wrapped record boundary (max `4,824 B` = **1× 5 KB unit**), whereas Profile C (`5,000 B` wire cap) reaches `6,440 B` (**2× Firehose cost**).
+4. **Bundle & PSRAM headroom:** With 250 grouped tags, `u32` wire aliases, and deadbands, the compiled bundle is `6,443 B` (37% headroom inside `10,240 B`). Host peak heap delta settles near ~1.27 MiB for Profiles B/C (~2.73 MiB in Profile A with initial allocator pools); ESP32-S3R8 internal-DRAM, stack, and live-publish verification remain for Phase 4 hardware testing.
