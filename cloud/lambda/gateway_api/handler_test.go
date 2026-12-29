@@ -348,3 +348,39 @@ func TestRestoreDeletedTagFromExportReclaimsOriginalAlias(t *testing.T) {
 		t.Fatalf("expected TagB restored with original alias 2, got %+v", restored.Config.Tags)
 	}
 }
+
+func TestAWSModeOmitsDuplicateCORSHeaders(t *testing.T) {
+	dir := t.TempDir()
+	r, err := repo.NewLocalRepo(filepath.Join(dir, "configs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(APIOptions{
+		LocalMode:     false,
+		AllowedOrigin: "https://example.cloudfront.net",
+		Repo:          r,
+		IoT:           newFakeIoT(),
+	})
+
+	// Allowed origin passes origin check but does NOT set Access-Control-Allow-Origin
+	// (Lambda Function URL cors block adds it; setting it here would duplicate it).
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Set("Origin", "https://example.cloudfront.net")
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for allowed origin, got %d", rec.Code)
+	}
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("expected empty Access-Control-Allow-Origin in AWS mode (handled by Function URL), got %q", acao)
+	}
+
+	// Disallowed origin is still rejected with 403.
+	badReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	badReq.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, badReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed origin, got %d", rec.Code)
+	}
+}

@@ -153,11 +153,17 @@ func (a *API) applyCORSAndCheckOrigin(w http.ResponseWriter, r *http.Request) bo
 		if !allowed {
 			return false
 		}
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Vary", "Origin")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-Match, Authorization, X-Amz-Date, X-Amz-Security-Token, X-Amz-Content-Sha256")
-		w.Header().Set("Access-Control-Expose-Headers", "ETag")
+		// In AWS mode, aws_lambda_function_url.cors already injects the
+		// Access-Control-* and Vary headers on every response; setting them
+		// again here duplicates Access-Control-Allow-Origin and causes
+		// browsers to reject the response with a CORS error.
+		if a.localMode {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-Match, Authorization, X-Amz-Date, X-Amz-Security-Token, X-Amz-Content-Sha256")
+			w.Header().Set("Access-Control-Expose-Headers", "ETag")
+		}
 	}
 	return true
 }
