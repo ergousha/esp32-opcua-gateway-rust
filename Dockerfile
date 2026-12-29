@@ -1,4 +1,4 @@
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm AS rust-builder
 
 WORKDIR /src
 COPY . .
@@ -12,14 +12,34 @@ RUN rm -f rust-toolchain.toml \
     && cp "target/${HOST_TUPLE}/release/opcua-test-server" /out/ \
     && cp "target/${HOST_TUPLE}/release/gateway-host" /out/
 
-FROM debian:bookworm-slim
+FROM golang:1.26-bookworm AS go-builder
+
+WORKDIR /src/cloud
+COPY cloud/go.mod cloud/go.sum ./
+RUN go mod download
+COPY cloud/ ./
+RUN CGO_ENABLED=0 go build -o /out/gateway-api ./lambda/gateway_api
+
+FROM debian:bookworm-slim AS gateway
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /out/opcua-test-server /usr/local/bin/opcua-test-server
-COPY --from=builder /out/gateway-host /usr/local/bin/gateway-host
+COPY --from=rust-builder /out/opcua-test-server /usr/local/bin/opcua-test-server
+COPY --from=rust-builder /out/gateway-host /usr/local/bin/gateway-host
 
-EXPOSE 4855 8081
+EXPOSE 4855 8081 8090
 ENTRYPOINT ["/usr/local/bin/gateway-host"]
+
+FROM debian:bookworm-slim AS gateway-api
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=go-builder /out/gateway-api /usr/local/bin/gateway-api
+COPY --from=rust-builder /out/gateway-host /usr/local/bin/gateway-host
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/gateway-api"]

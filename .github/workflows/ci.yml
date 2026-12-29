@@ -126,7 +126,7 @@ jobs:
 
           while IFS= read -r path; do
             case "$path" in
-              gateway-core/*|gateway-runtime/*|gateway-opcua/*|opcua-test-server/*|gateway-hil/*|gateway-host/*|crates/*|Cargo.toml|Cargo.lock|.cargo/*|.github/workflows/ci.yml)
+              gateway-core/*|gateway-runtime/*|gateway-opcua/*|opcua-test-server/*|gateway-hil/*|gateway-host/*|testdata/*|crates/*|Cargo.toml|Cargo.lock|.cargo/*|.github/workflows/ci.yml)
                 echo "host=true" >> "$GITHUB_OUTPUT"
                 exit 0
                 ;;
@@ -188,7 +188,7 @@ jobs:
 
           while IFS= read -r path; do
             case "$path" in
-              cloud/*|Cargo.toml|.github/workflows/ci.yml)
+              cloud/*|testdata/*|Cargo.toml|.github/workflows/ci.yml)
                 echo "cloud=true" >> "$GITHUB_OUTPUT"
                 exit 0
                 ;;
@@ -248,3 +248,66 @@ jobs:
         run: |
           tflint --init
           tflint --format compact
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        if: steps.filter.outputs.cloud == 'true'
+        with:
+          go-version-file: cloud/go.mod
+          cache-dependency-path: cloud/go.sum
+
+      - name: Go vet and tests
+        if: steps.filter.outputs.cloud == 'true'
+        working-directory: cloud
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  web:
+    name: web/
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check changed paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          changed_files="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+            --jq '.[].filename')"
+
+          while IFS= read -r path; do
+            case "$path" in
+              web/*|.github/workflows/ci.yml)
+                echo "web=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          echo "web=false" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: steps.filter.outputs.web == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.filter.outputs.web == 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install, typecheck, lint, test, and build
+        if: steps.filter.outputs.web == 'true'
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint
+          npm run test
+          npm run build

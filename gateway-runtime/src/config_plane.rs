@@ -48,6 +48,10 @@ pub struct ConfigPlane {
     applied_version: u32,
     /// Pending transition for the main loop to rebuild or drop its publisher.
     pending_update: Option<ConfigUpdate>,
+    /// True when a `shadow/get` request failed (e.g. publish limiter full) and
+    /// needs to be retried on a subsequent `report()` tick.
+    pending_get: bool,
+    last_get_error_ms: Option<i64>,
     last_report_ms: Option<i64>,
     last_reported_state: Option<ReportedSignature>,
     last_report_error_ms: Option<i64>,
@@ -71,6 +75,8 @@ impl ConfigPlane {
             subscribed_bundle_topic: None,
             applied_version: 0,
             pending_update: None,
+            pending_get: false,
+            last_get_error_ms: None,
             last_report_ms: None,
             last_reported_state: None,
             last_report_error_ms: None,
@@ -90,14 +96,23 @@ impl ConfigPlane {
     pub fn start(&mut self, client: &mut impl MqttTransport) -> Result<()> {
         self.last_report_error_ms = None;
         self.report_failing = false;
+        self.last_get_error_ms = None;
         for topic in self.topics.subscriptions() {
             client.subscribe(topic, QOS1)?;
         }
         if let Some(topic) = self.subscribed_bundle_topic.clone() {
             client.subscribe(&topic, QOS1)?;
         }
-        client.publish(&self.topics.get, QOS1, false, b"")?;
-        log::info!("requested {}", self.topics.get);
+        match client.publish(&self.topics.get, QOS1, false, b"") {
+            Ok(()) => {
+                self.pending_get = false;
+                log::info!("requested {}", self.topics.get);
+            }
+            Err(e) => {
+                self.pending_get = true;
+                log::warn!("initial {} publish deferred: {e:#}", self.topics.get);
+            }
+        }
         Ok(())
     }
 
@@ -139,15 +154,25 @@ impl ConfigPlane {
         store: &mut impl ConfigStore,
     ) {
         if topic == self.topics.get_accepted {
+            self.pending_get = false;
+            self.last_get_error_ms = None;
             self.on_desired(payload, client, store);
         } else if topic == self.topics.get_rejected {
+            self.pending_get = false;
+            self.last_get_error_ms = None;
             let err = shadow::parse_rejected(payload);
             log::warn!("shadow get rejected: {err}");
         } else if topic == self.topics.update_delta {
             match shadow::is_relevant_delta(payload) {
                 Ok((version, true)) => {
                     log::info!("shadow delta v{version}; re-reading the document");
-                    let _ = client.publish(&self.topics.get, QOS1, false, b"");
+                    if let Err(e) = client.publish(&self.topics.get, QOS1, false, b"") {
+                        log::warn!("shadow get after delta v{version} deferred: {e:#}");
+                        self.pending_get = true;
+                        self.last_get_error_ms = None;
+                    } else {
+                        self.pending_get = false;
+                    }
                 }
                 Ok((_, false)) => {}
                 Err(e) => log::warn!("unparseable shadow delta: {e}"),
@@ -327,6 +352,25 @@ impl ConfigPlane {
     /// [`ERROR_REPORT_INTERVAL_MS`] (30 min), and transitions to `Running` or
     /// `Idle` (or any changed error/version/counts) report immediately.
     pub fn report(&mut self, client: &mut impl MqttTransport, now_ms: i64) {
+        if self.pending_get {
+            let retry_due = self
+                .last_get_error_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= REPORT_ERROR_BACKOFF_MS);
+            if retry_due {
+                match client.publish(&self.topics.get, QOS1, false, b"") {
+                    Ok(()) => {
+                        self.pending_get = false;
+                        self.last_get_error_ms = None;
+                        log::info!("retried {}", self.topics.get);
+                    }
+                    Err(e) => {
+                        log::debug!("shadow get retry still failing: {e:#}");
+                        self.last_get_error_ms = Some(now_ms);
+                    }
+                }
+            }
+        }
+
         let heap = (self.free_heap)();
         let (payload, state) = self.opcua.update_reported(|r| {
             r.free_heap = heap;
@@ -734,5 +778,65 @@ mod tests {
         assert_eq!(mqtt.attempts, 1);
         plane.report(&mut mqtt, 5_000);
         assert_eq!(mqtt.attempts, 2);
+    }
+
+    #[test]
+    fn delta_get_failure_retries_on_subsequent_report_tick() {
+        struct FlakyGetMqtt {
+            fail_get: bool,
+            gets: usize,
+        }
+        impl MqttTransport for FlakyGetMqtt {
+            fn publish(
+                &mut self,
+                topic: &str,
+                _qos: QoS,
+                _retain: bool,
+                _payload: &[u8],
+            ) -> Result<()> {
+                if topic.ends_with("/get") {
+                    self.gets += 1;
+                    if self.fail_get {
+                        return Err(anyhow::anyhow!("publish limit reached"));
+                    }
+                }
+                Ok(())
+            }
+            fn subscribe(&mut self, _topic: &str, _qos: QoS) -> Result<()> {
+                Ok(())
+            }
+            fn unsubscribe(&mut self, _topic: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let (mut plane, _client, _) = setup();
+        let mut store = MemStore::default();
+        let mut mqtt = FlakyGetMqtt {
+            fail_get: true,
+            gets: 0,
+        };
+
+        let delta_topic = plane.topics().update_delta.clone();
+        plane.handle(
+            &delta_topic,
+            br#"{"version":5,"state":{"cfg":{"v":3}}}"#,
+            &mut mqtt,
+            &mut store,
+        );
+        assert_eq!(mqtt.gets, 1);
+
+        // First retry attempt still fails -> backs off 5 s.
+        plane.report(&mut mqtt, 1_000);
+        assert_eq!(mqtt.gets, 2);
+        plane.report(&mut mqtt, 3_000);
+        assert_eq!(mqtt.gets, 2);
+
+        // Once limiter frees up, retry succeeds and clears pending_get.
+        mqtt.fail_get = false;
+        plane.report(&mut mqtt, 6_000);
+        assert_eq!(mqtt.gets, 3);
+        plane.report(&mut mqtt, 12_000);
+        assert_eq!(mqtt.gets, 3);
     }
 }
